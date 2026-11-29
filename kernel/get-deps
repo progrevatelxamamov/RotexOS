@@ -46,6 +46,16 @@ clone_repo_commit \
     limine-protocol \
     da65184e91f80fcb397270121b1e2515a11e01ee
 
+clone_repo_commit \
+    https://github.com/uACPI/uACPI.git \
+    uacpi \
+    c0edecef62bcac6ce3f783540099190bafadadda
+
+clone_repo_commit \
+    https://github.com/Mintsuki/flanterm.git \
+    flanterm \
+    af9ee5487a193d41a25f79adce29f8541449b8b0
+
 touch .deps-obtained
 
 printf "\nDependencies obtained successfully.\n"
