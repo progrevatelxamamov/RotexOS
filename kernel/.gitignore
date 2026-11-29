@@ -4,5 +4,7 @@
 /freestanding-c-hdrs
 /cc-runtime
 /limine-protocol
+/uacpi
+/flanterm
 /bin
 /obj

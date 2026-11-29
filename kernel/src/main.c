@@ -1,28 +1,75 @@
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
+/*
+ * RotexOS - Main Kernel Orchestrator (`kmain`)
+ *
+ * Boot sequence:
+ *   1. Serial + Framebuffer Console (`flanterm`)
+ *   2. CPUID Feature Detection (Windows 7 era SSE2 baseline + modern extensions)
+ *   3. Physical Memory Manager (`PMM`), Kernel Slab Heap (`kheap`), 4-Level VMM
+ *      with Shared Ring-3 Pot (`PML4[255]`, `0x00007F8000000000+`)
+ *   4. Per-CPU GDT/TSS, 256-entry IDT, SYSCALL/SYSRET MSRs
+ *   5. Built-in ACPI (`uACPI`) early table setup (RSDP, MADT, HPET, MCFG)
+ *   6. Timekeeping (HPET / PIT-calibrated TSC + CMOS RTC) & Local/IO APIC
+ *   7. 32-Priority Preemptive O(1) SMP Scheduler + Application Processor (AP) Bringup
+ *   8. Full built-in `uACPI` AML Interpreter, Namespace Load & APIC `_PIC(1)` Mode
+ *   9. VFS (`ramfs`, `devtmpfs`, `procfs`, `sysfs`, `ext4`) & Linux x86_64 vDSO
+ *  10. Subsystems (`storage`, `video/drm-kms`, `input/evdev`, `usb`, `net`, `audio`)
+ *  11. PCI/PCIe Enumeration & Ring-3 `.sys` Driver Cauldron (`*.sys` modules)
+ *  12. Automatic Arch Linux Disk Mount & PID 1 (`systemd` / `startplasma-wayland` / `/sbin/init`)
+ */
+
+#include <rotex/types.h>
+#include <rotex/string.h>
+#include <rotex/klog.h>
+#include <rotex/acpi.h>
+#include <arch/x86_64/cpu.h>
+#include <arch/x86_64/gdt.h>
+#include <arch/x86_64/idt.h>
+#include <arch/x86_64/apic.h>
+#include <arch/x86_64/smp.h>
+#include <mm/pmm.h>
+#include <mm/heap.h>
+#include <mm/vmm.h>
+#include <sched/sched.h>
+#include <fs/vfs.h>
+#include <exec/elf.h>
+#include <sys/sys_drv.h>
+#include <subsys/subsys.h>
+#include <abi/linux/syscall.h>
 #include <limine.h>
 
-// Set the base revision to 6, this is recommended as this is the latest
-// base revision described by the Limine boot protocol specification.
-// See specification for further info.
-
+/* Limine Boot Protocol Requests */
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
 
-// The Limine requests can be placed anywhere, but it is important that
-// the compiler does not optimise them away, so, usually, they should
-// be made volatile or equivalent, _and_ they should be accessed at least
-// once or marked as used with the "used" attribute as done here.
-
 __attribute__((used, section(".limine_requests")))
-static volatile struct limine_framebuffer_request framebuffer_request = {
+static volatile struct limine_framebuffer_request g_fb_req = {
     .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
     .revision = 0
 };
 
-// Finally, define the start and end markers for the Limine requests.
-// These can also be moved anywhere, to any .c file, as seen fit.
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request g_hhdm_req = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request g_memmap_req = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_rsdp_request g_rsdp_req = {
+    .id = LIMINE_RSDP_REQUEST_ID,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_module_request g_module_req = {
+    .id = LIMINE_MODULE_REQUEST_ID,
+    .revision = 0
+};
 
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
@@ -30,67 +77,138 @@ static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_
 __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
-// Halt and catch fire function.
-static void hcf(void) {
-    for (;;) {
-        asm ("hlt");
+/* Post-SMP worker thread: finishes full uACPI, loads Ring-3 `.sys` drivers,
+ * probes Arch Linux Ext4 rootfs, and launches PID 1 in Ring 3! */
+static void kernel_late_init_thread(void *arg) {
+    (void)arg;
+
+    /* Initialize full built-in uACPI AML interpreter now that scheduler & semaphores run */
+    acpi_subsystem_init_full();
+
+    /* Enumerate PCI/PCIe buses & launch all `.sys` drivers in Shared Ring-3 Pot */
+    pci_enumerate_all();
+    sys_driver_manager_init();
+    sys_load_boot_modules(g_module_req.response);
+
+    /* Give Ring-3 `.sys` storage drivers (`nvme.sys`, `ahci.sys`, `virtio_blk.sys`)
+     * a brief window to initialize controllers, probe partitions, and mount Arch root */
+    sched_sleep_ms(120);
+    storage_automount_arch_root();
+
+    /* Candidate PID 1 entry points (Arch Linux disk -> initramfs fallback) */
+    static const char *const init_candidates[] = {
+        "/mnt/arch/usr/lib/systemd/systemd",
+        "/mnt/arch/sbin/init",
+        "/mnt/arch/bin/bash",
+        "/sbin/init",
+        "/bin/init",
+        "/bin/sh",
+        NULL
+    };
+
+    process_t *init_proc = process_create("init", NULL, false, true);
+    if (!init_proc) {
+        kpanic("init: Failed to create PID 1 process");
     }
-}
 
-// Scale an 8-bit colour channel value to the size the framebuffer gives the
-// channel and move it into place within a pixel.
-static uint32_t fb_channel(uint8_t value, uint8_t mask_size, uint8_t mask_shift) {
-    uint64_t max = ((uint64_t)1 << mask_size) - 1;
-    return (uint32_t)((value * max / 255) << mask_shift);
-}
+    /* Open standard FDs 0 (stdin), 1 (stdout), 2 (stderr) -> `/dev/console` */
+    file_desc_t *con_in = NULL, *con_out = NULL, *con_err = NULL;
+    if (vfs_open_at(init_proc, AT_FDCWD, "/dev/console", O_RDWR, 0, &con_in) == 0) {
+        con_out = vfs_dup_fd(con_in);
+        con_err = vfs_dup_fd(con_in);
+        proc_alloc_fd(init_proc, con_in,  0, 0);
+        proc_alloc_fd(init_proc, con_out, 1, 0);
+        proc_alloc_fd(init_proc, con_err, 2, 0);
+    }
 
-// Build a pixel from 8-bit red, green and blue values following the channel
-// layout of the framebuffer.
-static uint32_t fb_pixel(struct limine_framebuffer *fb, uint8_t red, uint8_t green, uint8_t blue) {
-    return fb_channel(red, fb->red_mask_size, fb->red_mask_shift)
-         | fb_channel(green, fb->green_mask_size, fb->green_mask_shift)
-         | fb_channel(blue, fb->blue_mask_size, fb->blue_mask_shift);
-}
+    char *init_envp[] = {
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin:/sbin",
+        "HOME=/root",
+        "TERM=xterm-256color",
+        "XDG_RUNTIME_DIR=/run/user/0",
+        "XDG_SESSION_TYPE=wayland",
+        "WAYLAND_DISPLAY=wayland-0",
+        "QT_QPA_PLATFORM=wayland",
+        "KWIN_COMPOSE=Q",
+        NULL
+    };
 
-// Print a nice pattern to a framebuffer as an example.
-static void fb_pattern(struct limine_framebuffer *fb) {
-    volatile uint32_t *fb_ptr = fb->address;
-    for (size_t y = 0; y < fb->height; y++) {
-        for (size_t x = 0; x < fb->width; x++) {
-            uint8_t nX = x * 255 / fb->width;
-            uint8_t nY = y * 255 / fb->height;
-            fb_ptr[y * (fb->pitch / 4) + x] = fb_pixel(fb, 0, nY, nX);
+    for (int i = 0; init_candidates[i] != NULL; i++) {
+        char *init_argv[] = { (char *)init_candidates[i], NULL };
+        virt_addr_t rip = 0, rsp = 0;
+        if (elf_load_executable(init_proc, init_candidates[i], init_argv, init_envp, &rip, &rsp) == 0) {
+            thread_t *t = uthread_create(init_proc, "init", rip, rsp, SCHED_PRIO_COMPOSITOR);
+            if (t) {
+                klog(KLOG_NOTICE, "init",
+                     "Launching Ring-3 PID %d ('%s') @ RIP=%p RSP=%p",
+                     init_proc->pid, init_candidates[i], (void *)rip, (void *)rsp);
+                sched_enqueue(t);
+                return;
+            }
         }
     }
+
+    klog(KLOG_WARN, "init",
+         "No userland /sbin/init binary found; Ring-3 .sys driver cauldron remains active.");
 }
 
-// The following will be our kernel's entry point.
-// If renaming kmain() to something else, make sure to change the
-// linker script accordingly.
 void kmain(void) {
-    // Ensure the bootloader actually understands our base revision (see spec).
-    if (LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision) == false) {
-        hcf();
+    __asm__ volatile("cli");
+
+    klog_early_init();
+
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        kpanic("Bootloader does not support Limine base revision 6");
     }
 
-    // Ensure we got a framebuffer.
-    if (framebuffer_request.response == NULL
-     || framebuffer_request.response->framebuffer_count < 1) {
-        hcf();
+    struct limine_framebuffer *boot_fb = NULL;
+    if (g_fb_req.response && g_fb_req.response->framebuffer_count > 0) {
+        boot_fb = g_fb_req.response->framebuffers[0];
+        klog_fb_init(boot_fb);
     }
 
-    // Print the pattern to every framebuffer.
-    for (uint64_t i = 0; i < framebuffer_request.response->framebuffer_count; i++) {
-        struct limine_framebuffer *framebuffer = framebuffer_request.response->framebuffers[i];
+    kprintf("\n\033[1;36m"
+            "  ____       _            ___  ____  \n"
+            " |  _ \\ ___ | |_ _____  _/ _ \\/ ___| \n"
+            " | |_) / _ \\| __/ _ \\ \\/ / | | \\___ \\ \n"
+            " |  _ < (_) | ||  __/>  <| |_| |___) |\n"
+            " |_| \\_\\___/ \\__\\___/_/\\_\\\\___/|____/ \n"
+            "\033[0m"
+            " \033[1;37mRotexOS 64-bit UNIX Kernel\033[0m | Ring-3 .sys Cauldron | Built-in uACPI | Arch Linux ABI\n\n");
 
-        // Ensure the framebuffer has 32-bit RGB pixels, the only kind we handle.
-        if (framebuffer->memory_model != LIMINE_FRAMEBUFFER_RGB || framebuffer->bpp != 32) {
-            hcf();
-        }
+    cpu_detect_features();
 
-        fb_pattern(framebuffer);
+    if (!g_hhdm_req.response || !g_memmap_req.response) {
+        kpanic("Missing Limine HHDM or Memory Map response");
     }
 
-    // We're done, just hang...
-    hcf();
+    pmm_init(g_memmap_req.response, g_hhdm_req.response->offset);
+    kheap_init();
+    vmm_init();
+
+    smp_init_bsp_early();
+    idt_init();
+    syscall_init_cpu();
+
+    acpi_early_init(g_rsdp_req.response);
+    time_init();
+    lapic_init_bsp();
+    madt_and_ioapic_init();
+
+    vfs_init();
+    vdso_init();
+    subsystems_init_all(boot_fb);
+
+    sched_init();
+    smp_boot_all_aps();
+
+    /* Queue high-level initialization worker thread & start 250 Hz BSP preemption timer */
+    thread_t *late_worker = kthread_create("kinit_worker", kernel_late_init_thread,
+                                           NULL, SCHED_PRIO_DRIVER);
+    sched_enqueue(late_worker);
+
+    lapic_timer_init(250);
+    __asm__ volatile("sti");
+
+    sched_enter_idle_loop();
 }
