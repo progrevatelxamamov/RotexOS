@@ -3,5 +3,7 @@
 /edk2-ovmf-bins
 /edk2-ovmf-bins.tar.gz
 /iso_root
+/drivers/bin
+/user/init/bin
 *.iso
 *.hdd

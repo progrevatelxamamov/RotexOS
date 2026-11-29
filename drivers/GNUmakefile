@@ -1,0 +1,97 @@
+# RotexOS Ring-3 `.sys` Modular Hardware Driver Build System
+
+CC      ?= cc
+CFLAGS  := -O2 -pipe -Wall -Wextra -std=gnu11 -ffreestanding -fno-stack-protector \
+           -fno-stack-check -fPIC -m64 -march=x86-64 -mno-red-zone -nostdlib -nostdinc \
+           -isystem ../kernel/freestanding-c-hdrs/include -I include
+LDFLAGS := -nostdlib -pie -Wl,--build-id=none -Wl,-z,max-page-size=0x1000 \
+           -Wl,-z,noexecstack -Wl,-T,sys_driver.lds
+
+BIN_DIR := bin
+
+SYS_TARGETS := \
+    $(BIN_DIR)/ahci.sys \
+    $(BIN_DIR)/nvme.sys \
+    $(BIN_DIR)/ata_piix.sys \
+    $(BIN_DIR)/virtio_blk.sys \
+    $(BIN_DIR)/gop_drm.sys \
+    $(BIN_DIR)/virtio_gpu.sys \
+    $(BIN_DIR)/xhci.sys \
+    $(BIN_DIR)/ehci.sys \
+    $(BIN_DIR)/uhci_ohci.sys \
+    $(BIN_DIR)/usb_hid.sys \
+    $(BIN_DIR)/usb_storage.sys \
+    $(BIN_DIR)/e1000.sys \
+    $(BIN_DIR)/rtl8169.sys \
+    $(BIN_DIR)/virtio_net.sys \
+    $(BIN_DIR)/hda.sys \
+    $(BIN_DIR)/ac97.sys \
+    $(BIN_DIR)/ps2.sys \
+    $(BIN_DIR)/rtc_cmos.sys \
+    $(BIN_DIR)/serial_16550.sys
+
+.PHONY: all clean
+all: $(SYS_TARGETS)
+
+$(BIN_DIR):
+	mkdir -p $(BIN_DIR)
+
+$(BIN_DIR)/ahci.sys: storage/ahci/ahci_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/nvme.sys: storage/nvme/nvme_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/ata_piix.sys: storage/ata_piix/ata_piix_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/virtio_blk.sys: storage/virtio_blk/virtio_blk_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/gop_drm.sys: video/gop_drm/gop_drm_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/virtio_gpu.sys: video/virtio_gpu/virtio_gpu_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/xhci.sys: usb/xhci/xhci_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/ehci.sys: usb/ehci/ehci_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/uhci_ohci.sys: usb/uhci_ohci/uhci_ohci_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/usb_hid.sys: usb/usb_hid/usb_hid_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/usb_storage.sys: usb/usb_storage/usb_storage_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/e1000.sys: net/e1000/e1000_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/rtl8169.sys: net/rtl8169/rtl8169_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/virtio_net.sys: net/virtio_net/virtio_net_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/hda.sys: audio/hda/hda_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/ac97.sys: audio/ac97/ac97_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/ps2.sys: input/ps2/ps2_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/rtc_cmos.sys: char/rtc_cmos/rtc_cmos_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/serial_16550.sys: char/serial_16550/serial_16550_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+clean:
+	rm -rf $(BIN_DIR)
