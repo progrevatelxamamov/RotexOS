@@ -141,42 +141,58 @@ static char *const g_plasma_envp[] = {
 };
 
 static void try_handoff_arch_linux(bool launch_plasma_directly) {
-    if (file_exists("/mnt/arch/usr/lib/ld-linux-x86-64.so.2") ||
-        file_exists("/mnt/arch/lib64/ld-linux-x86-64.so.2") ||
-        file_exists("/mnt/arch/bin/sh")) {
-        puts_out("[init] Switching root (`chroot`) into Arch Linux disk at /mnt/arch...\n");
-        sys4(SYS_chroot, (uint64_t)"/mnt/arch", 0, 0, 0);
-        sys4(SYS_chdir, (uint64_t)"/", 0, 0, 0);
+    bool has_arch = file_exists("/mnt/arch/usr/lib/ld-linux-x86-64.so.2") ||
+                    file_exists("/mnt/arch/lib64/ld-linux-x86-64.so.2") ||
+                    file_exists("/mnt/arch/bin/sh");
+    if (!has_arch) {
+        return;
     }
+
+    puts_out("[init] Switching root (`chroot`) into Arch Linux disk at /mnt/arch...\n");
+    sys4(SYS_chroot, (uint64_t)"/mnt/arch", 0, 0, 0);
+    sys4(SYS_chdir, (uint64_t)"/mnt/arch", 0, 0, 0);
 
     sys4(SYS_mkdir, (uint64_t)"/run/user", 0755, 0, 0);
     sys4(SYS_mkdir, (uint64_t)"/run/user/0", 0700, 0, 0);
     sys4(SYS_chmod, (uint64_t)"/run/user/0", 0700, 0, 0);
 
-    if (launch_plasma_directly && file_exists("/usr/bin/startplasma-wayland")) {
-        puts_out("[init] Launching KDE Plasma 6 (Wayland) via /usr/bin/startplasma-wayland...\n");
-        char *const argv[] = { "/usr/bin/startplasma-wayland", NULL };
+    if (launch_plasma_directly && file_exists("/mnt/arch/usr/bin/startplasma-wayland")) {
+        puts_out("[init] Launching KDE Plasma 6 (Wayland) via /mnt/arch/usr/bin/startplasma-wayland...\n");
+        char *const argv[] = { "/mnt/arch/usr/bin/startplasma-wayland", NULL };
         sys4(SYS_execve, (uint64_t)argv[0], (uint64_t)argv, (uint64_t)g_plasma_envp, 0);
     }
-    if (launch_plasma_directly && file_exists("/usr/bin/kwin_wayland")) {
-        puts_out("[init] Launching KWin 6 Wayland Compositor (/usr/bin/kwin_wayland --drm)...\n");
-        char *const argv[] = { "/usr/bin/kwin_wayland", "--drm", "--xwayland", NULL };
+    if (launch_plasma_directly && file_exists("/mnt/arch/usr/bin/kwin_wayland")) {
+        puts_out("[init] Launching KWin 6 Wayland Compositor (/mnt/arch/usr/bin/kwin_wayland --drm)...\n");
+        char *const argv[] = { "/mnt/arch/usr/bin/kwin_wayland", "--drm", "--xwayland", NULL };
         sys4(SYS_execve, (uint64_t)argv[0], (uint64_t)argv, (uint64_t)g_plasma_envp, 0);
     }
-    if (!launch_plasma_directly && file_exists("/sbin/init")) {
-        puts_out("[init] Handing PID 1 to Arch Linux /sbin/init...\n");
-        char *const argv[] = { "/sbin/init", NULL };
+    if (!launch_plasma_directly && file_exists("/mnt/arch/sbin/init")) {
+        puts_out("[init] Handing PID 1 to Arch Linux /mnt/arch/sbin/init...\n");
+        char *const argv[] = { "/mnt/arch/sbin/init", NULL };
         sys4(SYS_execve, (uint64_t)argv[0], (uint64_t)argv, (uint64_t)g_plasma_envp, 0);
     }
-    if (file_exists("/bin/bash")) {
-        puts_out("[init] Launching Arch Linux /bin/bash...\n");
-        char *const argv[] = { "/bin/bash", "--login", NULL };
+    if (file_exists("/mnt/arch/bin/bash")) {
+        puts_out("[init] Launching Arch Linux /mnt/arch/bin/bash...\n");
+        char *const argv[] = { "/mnt/arch/bin/bash", "--login", NULL };
         sys4(SYS_execve, (uint64_t)argv[0], (uint64_t)argv, (uint64_t)g_plasma_envp, 0);
     }
 }
 
-void _start(void) __attribute__((noreturn));
-void _start(void) {
+/* Linux x86_64 ELF process entry starts with `(rsp % 16) == 0` (`argc` on top of stack).
+ * Align `%rsp` to 16 bytes and `call init_main` so `init_main` enters with standard
+ * SysV AMD64 `(rsp % 16) == 8` alignment for SSE `movaps`/`movdqa` instructions! */
+__asm__(
+    ".globl _start\n"
+    ".type _start, @function\n"
+    "_start:\n"
+    "    xor %rbp, %rbp\n"
+    "    and $-16, %rsp\n"
+    "    call init_main\n"
+    "    ud2\n"
+);
+
+void init_main(void) __attribute__((noreturn));
+void init_main(void) {
     /* Give asynchronous `.sys` storage drivers (`ahci.sys`, `nvme.sys`, `virtio_blk.sys`,
      * `ata_piix.sys`) a brief moment to complete partition probing & Ext4 automount */
     struct { int64_t s; int64_t ns; } wait_ts = { 0, 80000000L }; /* 80 ms */
@@ -201,6 +217,7 @@ void _start(void) {
             int64_t r = sys4(SYS_read, 0, (uint64_t)&c, 1, 0);
             if (r <= 0) continue;
             if (c == '\r' || c == '\n') {
+                puts_out("\n");
                 break;
             }
             if ((c == '\b' || c == 127)) {

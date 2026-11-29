@@ -389,17 +389,16 @@ int sys_load_boot_modules(struct limine_module_response *mod_resp) {
             continue;
         }
 
-        /* Standalone ELF64 userspace boot module (e.g., `/sbin/init`) */
+        /* Standalone ELF64 userspace boot module (e.g., `/sbin/rotex-init`) */
         if (mf->size >= 4 &&
             ((const uint8_t *)mf->address)[0] == 0x7F &&
             ((const uint8_t *)mf->address)[1] == 'E'  &&
             ((const uint8_t *)mf->address)[2] == 'L'  &&
             ((const uint8_t *)mf->address)[3] == 'F') {
-            const char *dst_path = (path[0] == '/') ? path : "/sbin/init";
+            const char *dst_path = (strcmp(bname, "init") == 0)
+                                 ? "/sbin/rotex-init"
+                                 : ((path[0] == '/') ? path : "/sbin/rotex-init");
             ramfs_add_file_bytes(dst_path, mf->address, (size_t)mf->size, 0755);
-            if (strcmp(bname, "init") == 0 && strcmp(dst_path, "/sbin/init") != 0) {
-                ramfs_add_file_bytes("/sbin/init", mf->address, (size_t)mf->size, 0755);
-            }
             klog(KLOG_INFO, "sys_drv", "Installed ELF64 boot module '%s' -> %s (%zu bytes)",
                  bname, dst_path, (size_t)mf->size);
         }

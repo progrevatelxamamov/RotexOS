@@ -95,11 +95,12 @@ static void kernel_late_init_thread(void *arg) {
     sched_sleep_ms(120);
     storage_automount_arch_root();
 
-    /* Candidate PID 1 entry points (Arch Linux disk -> initramfs fallback) */
+    /* Candidate PID 1 entry points (Arch Linux disk -> RotexOS init fallback) */
     static const char *const init_candidates[] = {
         "/mnt/arch/usr/lib/systemd/systemd",
         "/mnt/arch/sbin/init",
         "/mnt/arch/bin/bash",
+        "/sbin/rotex-init",
         "/sbin/init",
         "/bin/init",
         "/bin/sh",

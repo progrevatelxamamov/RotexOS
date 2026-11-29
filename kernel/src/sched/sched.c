@@ -160,6 +160,8 @@ process_t *process_create(const char *name, process_t *parent, bool is_driver, b
 
     if (parent == NULL && !user_space) {
         p->pid = 0; /* Kernel container process */
+    } else if (is_driver) {
+        p->pid = 0; /* Shared Ring-3 `.sys` Cauldron uses system PID 0 so userland `init` gets PID 1 */
     } else {
         p->pid = __atomic_fetch_add(&g_next_pid, 1, __ATOMIC_SEQ_CST);
     }

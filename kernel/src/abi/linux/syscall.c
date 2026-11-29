@@ -621,6 +621,17 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
         case __NR_umask:
             return 0;
 
+        case __NR_chroot: {
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, (const char *)a1, sizeof(kpath)) < 0) return -EFAULT;
+            vfs_node_t *vn = NULL;
+            int rc = vfs_resolve(proc->cwd, kpath, true, &vn);
+            if (rc < 0) return rc;
+            if (!S_ISDIR(vn->mode)) return -ENOTDIR;
+            strlcpy(proc->cwd, kpath, sizeof(proc->cwd));
+            return 0;
+        }
+
         /* ---------------- Virtual Memory (`brk`, `mmap`, `mprotect`, `munmap`) ---------------- */
         case __NR_brk: {
             address_space_t *as = proc->aspace;
