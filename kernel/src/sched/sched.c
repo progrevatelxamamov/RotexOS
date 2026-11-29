@@ -563,7 +563,7 @@ NORETURN void thread_exit(int exit_code) {
     bool last_thread = true;
     uint64_t flags = spin_lock_irqsave(&g_proc_table_lock);
     cur->state = THREAD_ZOMBIE;
-    if (cur->proc && !cur->proc->is_kernel_proc) {
+    if (cur->proc && !cur->proc->is_kernel_proc && !cur->proc->is_driver_proc) {
         thread_t *other;
         list_for_each_entry(other, &cur->proc->threads_list, proc_thread_node) {
             if (other != cur && other->state != THREAD_ZOMBIE) {

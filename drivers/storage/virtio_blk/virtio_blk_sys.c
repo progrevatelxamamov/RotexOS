@@ -86,13 +86,6 @@ int virtio_blk_main(void) {
                                          512, sectors, (uint64_t)ring);
         if (disk_idx < 0) continue;
 
-        int64_t child = drv_syscall5(57 /* __NR_fork */, 0, 0, 0, 0, 0);
-        if (child == 0) {
-            drv_sleep_ms(10);
-            drv_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_STORAGE, (uint64_t)disk_idx, 2, 0, 0);
-            drv_exit(0);
-        }
-
         uint16_t last_used = 0;
         for (;;) {
             drv_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_STORAGE, (uint64_t)disk_idx, 0, 500, 0);

@@ -243,20 +243,6 @@ int ahci_driver_main(void) {
                                              512, total_sectors, (uint64_t)ring);
             if (disk_idx < 0) continue;
 
-            /* Trigger GPT/MBR partition scan & Arch Linux root automount on separate request!
-             * Note: we enter the service loop first or spawn? Because `probe_partitions`
-             * submits sector reads to OUR ring, let's service requests in main loop while
-             * triggering partition probe asynchronously or pre-populating!
-             * Even better: spawn a helper or let's check: `SYS_ROTEX_SUBSYS_OP(2)` blocks
-             * waiting on `done_sem`, so we shouldn't call op=2 on the SAME single thread
-             * before entering our service loop! Let's fork a tiny child worker to trigger op=2! */
-            int64_t child = drv_syscall5(57 /* __NR_fork */, 0, 0, 0, 0, 0);
-            if (child == 0) {
-                drv_sleep_ms(10);
-                drv_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_STORAGE, (uint64_t)disk_idx, 2, 0, 0);
-                drv_exit(0);
-            }
-
             /* Ring-3 SATA I/O server loop */
             for (;;) {
                 drv_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_STORAGE, (uint64_t)disk_idx, 0, 500, 0);

@@ -201,7 +201,6 @@ void _start(void) {
             int64_t r = sys4(SYS_read, 0, (uint64_t)&c, 1, 0);
             if (r <= 0) continue;
             if (c == '\r' || c == '\n') {
-                puts_out("\n");
                 break;
             }
             if ((c == '\b' || c == 127)) {

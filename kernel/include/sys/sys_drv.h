@@ -112,4 +112,7 @@ int  sys_load_driver_from_vfs(const char *vfs_path);
 int64_t rotex_driver_syscall(uint64_t nr, uint64_t a1, uint64_t a2,
                              uint64_t a3, uint64_t a4, uint64_t a5);
 
+/* Format `/proc/modules` dynamically from loaded Ring-3 `.sys` driver list */
+int sys_drv_format_proc_modules(char *buf, size_t max_len);
+
 #endif /* ROTEX_SYS_DRV_H */

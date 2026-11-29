@@ -16,13 +16,13 @@ SECTIONS
         *(.text.entry)
         *(.text .text.*)
         *(.rodata .rodata.*)
+    } :text
+
+    .elfmeta : {
         *(.dynsym)
         *(.dynstr)
         *(.gnu.hash)
         *(.hash)
-    } :text
-
-    .rela.dyn : {
         *(.rela.dyn .rela.*)
     } :text
 

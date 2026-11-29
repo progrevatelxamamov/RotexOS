@@ -341,6 +341,22 @@ static bool ends_with_ci(const char *str, const char *suffix) {
     return strcasecmp(str + sl - xl, suffix) == 0;
 }
 
+int sys_drv_format_proc_modules(char *buf, size_t max_len) {
+    int n = 0;
+    uint64_t irq = spin_lock_irqsave(&g_sys_lock);
+    struct loaded_sys_module *m;
+    list_for_each_entry(m, &g_loaded_sys_list, node) {
+        if ((size_t)n + 128 >= max_len) break;
+        const char *st = (m->main_thread && m->main_thread->state != THREAD_ZOMBIE)
+                       ? "Live" : "OneShot-Done";
+        n += snprintf(buf + n, max_len - (size_t)n,
+                      "%-18s %7zu 1 - %-12s %p (Ring-3 Cauldron)\n",
+                      m->name, m->load_size, st, (void *)m->load_base);
+    }
+    spin_unlock_irqrestore(&g_sys_lock, irq);
+    return n;
+}
+
 int sys_load_boot_modules(struct limine_module_response *mod_resp) {
     if (!mod_resp || mod_resp->module_count == 0) {
         klog(KLOG_WARN, "sys_drv", "No Limine boot modules provided");
@@ -370,6 +386,22 @@ int sys_load_boot_modules(struct limine_module_response *mod_resp) {
             if (sys_load_driver_from_bytes(bname, mf->address, (size_t)mf->size) == 0) {
                 loaded++;
             }
+            continue;
+        }
+
+        /* Standalone ELF64 userspace boot module (e.g., `/sbin/init`) */
+        if (mf->size >= 4 &&
+            ((const uint8_t *)mf->address)[0] == 0x7F &&
+            ((const uint8_t *)mf->address)[1] == 'E'  &&
+            ((const uint8_t *)mf->address)[2] == 'L'  &&
+            ((const uint8_t *)mf->address)[3] == 'F') {
+            const char *dst_path = (path[0] == '/') ? path : "/sbin/init";
+            ramfs_add_file_bytes(dst_path, mf->address, (size_t)mf->size, 0755);
+            if (strcmp(bname, "init") == 0 && strcmp(dst_path, "/sbin/init") != 0) {
+                ramfs_add_file_bytes("/sbin/init", mf->address, (size_t)mf->size, 0755);
+            }
+            klog(KLOG_INFO, "sys_drv", "Installed ELF64 boot module '%s' -> %s (%zu bytes)",
+                 bname, dst_path, (size_t)mf->size);
         }
     }
 
@@ -377,9 +409,12 @@ int sys_load_boot_modules(struct limine_module_response *mod_resp) {
     return loaded;
 }
 
-/* ==========================================================================
- * Ring-3 `.sys` Driver System Call Dispatcher (`0x1000..0x10FF`)
- * ========================================================================== */
+static void Storage_probe_async_worker(void *arg) {
+    block_device_t *bd = arg;
+    sched_sleep_ms(15);
+    storage_probe_partitions(bd);
+    storage_automount_arch_root();
+}
 
 static void ring3_irq_handler_cb(struct interrupt_frame *frame, void *ctx) {
     (void)frame;
@@ -499,6 +534,9 @@ int64_t rotex_driver_syscall(uint64_t nr, uint64_t a1, uint64_t a2,
                 if (g_r3_disk_count < MAX_R3_DISKS) {
                     int idx = (int)g_r3_disk_count++;
                     g_r3_disks[idx] = bd;
+                    thread_t *pw = kthread_create("part_probe", Storage_probe_async_worker,
+                                                  bd, SCHED_PRIO_DEFAULT);
+                    if (pw) sched_enqueue(pw);
                     return idx;
                 }
                 return 0;

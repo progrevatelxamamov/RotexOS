@@ -173,5 +173,7 @@ int  audio_register_ring3_pcm(const char *driver_name, struct audio_pcm_ring *ri
 
 /* Initialize all kernel subsystems */
 void subsystems_init_all(struct limine_framebuffer *boot_fb);
+int  usb_format_proc_devices(char *buf, size_t max_len);
+int  net_format_proc_dev(char *buf, size_t max_len);
 
 #endif /* ROTEX_SUBSYS_ALL_H */
