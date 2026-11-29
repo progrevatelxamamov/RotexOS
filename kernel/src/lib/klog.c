@@ -94,7 +94,20 @@ static void klog_emit_locked(const char *str, size_t len) {
     }
 
     if (g_ft_ctx) {
-        flanterm_write(g_ft_ctx, str, len);
+        /* Translate '\n' -> "\r\n" (POSIX ONLCR) for VT100 flanterm so X resets to 0! */
+        size_t chunk_start = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (str[i] == '\n') {
+                if (i > chunk_start) {
+                    flanterm_write(g_ft_ctx, str + chunk_start, i - chunk_start);
+                }
+                flanterm_write(g_ft_ctx, "\r\n", 2);
+                chunk_start = i + 1;
+            }
+        }
+        if (chunk_start < len) {
+            flanterm_write(g_ft_ctx, str + chunk_start, len - chunk_start);
+        }
     }
 }
 
