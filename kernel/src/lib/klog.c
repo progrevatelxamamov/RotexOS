@@ -9,6 +9,8 @@
 #include <rotex/sync.h>
 #include <arch/x86_64/cpu.h>
 #include <arch/x86_64/apic.h>
+#include <arch/x86_64/idt.h>
+#include <arch/x86_64/smp.h>
 #include <limine.h>
 #include <flanterm.h>
 #include <flanterm_backends/fb.h>
@@ -171,8 +173,24 @@ ssize_t klog_read_buffer(char *dst, size_t max_len) {
     return (ssize_t)to_copy;
 }
 
+static volatile uint32_t g_in_panic = 0;
+
 NORETURN void kpanic(const char *fmt, ...) {
     __asm__ volatile("cli");
+
+    /* Ensure only ONE CPU prints the panic banner and halts all sibling cores! */
+    if (__atomic_exchange_n(&g_in_panic, 1U, __ATOMIC_ACQ_REL) != 0) {
+        for (;;) {
+            __asm__ volatile("cli; hlt");
+        }
+    }
+
+    if (smp_online_cpu_count() > 1) {
+        lapic_broadcast_ipi(IRQ_IPI_PANIC, false);
+    }
+
+    /* Acquire or bypass lock now that all sibling CPUs are halted */
+    (void)spin_trylock(&g_klog_lock);
 
     char msg[512];
     va_list ap;

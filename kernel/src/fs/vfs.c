@@ -641,6 +641,12 @@ static ssize_t proc_dynamic_read(vfs_node_t *node, void *buf, size_t len, uint64
                      "tmpfs /tmp tmpfs rw,mode=1777 0 0\n");
     } else if (strcmp(kind, "cmdline") == 0) {
         n = snprintf(tmp, sizeof(tmp), "root=/dev/sda1 rw quiet rotex.ring3_pot=1\n");
+    } else if (strcmp(kind, "modules") == 0) {
+        n = sys_drv_format_proc_modules(tmp, sizeof(tmp));
+    } else if (strcmp(kind, "usb_devs") == 0) {
+        n = usb_format_proc_devices(tmp, sizeof(tmp));
+    } else if (strcmp(kind, "net_dev") == 0) {
+        n = net_format_proc_dev(tmp, sizeof(tmp));
     }
 
     if (n <= 0 || offset >= (uint64_t)n) return 0;

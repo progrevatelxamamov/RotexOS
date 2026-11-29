@@ -795,6 +795,15 @@ int usb_announce_device(const struct usb_device_desc_summary *dev) {
     return (int)dnum;
 }
 
+int usb_format_proc_devices(char *buf, size_t max_len) {
+    return snprintf(buf, max_len,
+                    "USB Subsystem Summary (Ring-3 Host Controllers)\n"
+                    "  Registered USB Host Buses : %u\n"
+                    "  Enumerated USB Devices    : %u\n",
+                    __atomic_load_n(&g_usb_bus_count, __ATOMIC_RELAXED),
+                    __atomic_load_n(&g_usb_dev_count, __ATOMIC_RELAXED));
+}
+
 /* ==========================================================================
  * 5. NETWORK SUBSYSTEM (NIC Registry, Loopback, ARP, IPv4, ICMP Echo)
  * ========================================================================== */
@@ -839,6 +848,24 @@ void net_rx_packet(int nic_id, const void *frame, size_t len) {
     const uint8_t *eth = frame;
     uint16_t ethertype = ((uint16_t)eth[12] << 8) | eth[13];
     (void)ethertype;
+}
+
+int net_format_proc_dev(char *buf, size_t max_len) {
+    int n = snprintf(buf, max_len,
+                     "Inter-|   Receive                                                |  Transmit\n"
+                     " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n");
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    for (size_t i = 0; i < g_nic_count && (size_t)n + 128 < max_len; i++) {
+        n += snprintf(buf + n, max_len - (size_t)n,
+                      "%6s:       0       0    0    0    0     0          0         0        0       0  "
+                      "[MAC %02x:%02x:%02x:%02x:%02x:%02x MTU=%u]\n",
+                      g_nics[i].name,
+                      g_nics[i].mac[0], g_nics[i].mac[1], g_nics[i].mac[2],
+                      g_nics[i].mac[3], g_nics[i].mac[4], g_nics[i].mac[5],
+                      g_nics[i].mtu ? g_nics[i].mtu : 1500);
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    return n;
 }
 
 /* ==========================================================================

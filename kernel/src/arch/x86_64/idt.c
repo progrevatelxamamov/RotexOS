@@ -172,8 +172,15 @@ void idt_dispatch_interrupt(struct interrupt_frame *frame) {
                 return;
             }
 
-            /* If fault originated in Ring 3 user process, terminate process cleanly */
-            if ((frame->cs & 3) == 3 && cur && cur->proc && cur->proc->pid > 1) {
+            /* If fault originated in Ring 3, isolate the faulting thread or process cleanly */
+            if ((frame->cs & 3) == 3 && cur && cur->proc) {
+                if (cur->proc->is_driver_proc) {
+                    klog(KLOG_ERR, "trap",
+                         "Ring-3 .sys driver '%s' (TID=%d) faulted at VA=%p RIP=%p ERR=%#llx (isolating thread)",
+                         cur->name, cur->tid, (void *)cr2, (void *)frame->rip,
+                         (unsigned long long)frame->error_code);
+                    thread_exit(128 + 11);
+                }
                 klog(KLOG_ERR, "trap",
                      "PID %d (%s) SIGSEGV at VA=%p RIP=%p ERR=%#llx",
                      cur->proc->pid, cur->proc->name,
@@ -189,7 +196,14 @@ void idt_dispatch_interrupt(struct interrupt_frame *frame) {
 
         if ((frame->cs & 3) == 3) {
             thread_t *cur = sched_current_thread();
-            if (cur && cur->proc && cur->proc->pid > 1) {
+            if (cur && cur->proc) {
+                if (cur->proc->is_driver_proc) {
+                    klog(KLOG_ERR, "trap",
+                         "Ring-3 .sys driver '%s' (TID=%d) exception %u (%s) at RIP=%p ERR=%#llx (isolating thread)",
+                         cur->name, cur->tid, vec, g_exc_names[vec],
+                         (void *)frame->rip, (unsigned long long)frame->error_code);
+                    thread_exit(128 + 4);
+                }
                 klog(KLOG_ERR, "trap",
                      "PID %d (%s) exception %u (%s) at RIP=%p ERR=%#llx",
                      cur->proc->pid, cur->proc->name, vec, g_exc_names[vec],
