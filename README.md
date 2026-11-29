@@ -63,13 +63,19 @@ RotexOS/
 make -j$(nproc) build
 ```
 
-### 2. Build Bootable Limine ISO / Disk Image
+### 2. Build Bootable USB Flash Drive `.img` (BIOS + UEFI, Zero `sudo`/`mtools` Needed)
+```bash
+./tools/build-usb-img.sh              # Produces rotexos-usb.img (or: make usb-img)
+sudo dd if=rotexos-usb.img of=/dev/sdX bs=4M status=progress oflag=sync
+```
+
+### 3. Build Bootable Limine ISO / Disk Image
 ```bash
 make iso        # Produces rotexos.iso (BIOS + UEFI bootable)
 make all-hdd    # Produces rotexos.hdd (GPT + BIOS/UEFI Limine)
 ```
 
-### 3. Boot with an Arch Linux Root Disk (KDE Plasma 6 Wayland)
+### 4. Boot with an Arch Linux Root Disk (KDE Plasma 6 Wayland)
 Attach any raw GPT or MBR disk image containing an **Ext4** Arch Linux installation (`base`, `plasma-desktop`, `kwin`, `wayland`, `pipewire`):
 ```bash
 make run-arch ARCH_DISK=/path/to/archlinux.img

@@ -27,13 +27,19 @@ HOST_CPPFLAGS :=
 HOST_LDFLAGS :=
 HOST_LIBS :=
 
-.PHONY: all build kernel drivers user-init iso all-hdd
+.PHONY: all build kernel drivers user-init iso usb-img all-hdd
 all: build
 
 # Build all OS binaries (Kernel + 19 Ring-3 `.sys` Drivers + Ring-3 `init`) without requiring xorriso
 build: kernel drivers user-init
 
 iso: $(IMAGE_NAME).iso
+
+# Build bootable BIOS + UEFI USB flash drive `.img` (`rotexos-usb.img`) without root/mtools/sgdisk
+usb-img: $(IMAGE_NAME)-usb.img
+
+$(IMAGE_NAME)-usb.img: kernel drivers user-init
+	./tools/build-usb-img.sh $@
 
 all-hdd: $(IMAGE_NAME).hdd
 
@@ -73,13 +79,10 @@ edk2-ovmf-bins: edk2-ovmf-bins.tar.gz
 	rm -rf edk2-ovmf-bins
 	gunzip < edk2-ovmf-bins.tar.gz | tar -xf -
 
-.INTERMEDIATE: limine-binary.tar.gz
-limine-binary.tar.gz:
-	curl -fL -o $@ https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz
-
-limine-binary/limine: limine-binary.tar.gz
+limine-binary/limine:
 	rm -rf limine-binary
-	gunzip < limine-binary.tar.gz | tar -xf -
+	git clone --branch=v11.x-binary --depth=1 https://github.com/Limine-Bootloader/Limine.git limine-binary
+	rm -rf limine-binary/.git
 	$(MAKE) -C limine-binary \
 		CC="$(HOST_CC)" \
 		CFLAGS="$(HOST_CFLAGS)" \
