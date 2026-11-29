@@ -135,6 +135,7 @@ struct process;
 #define __NR_sched_get_priority_min 147
 #define __NR_prctl                  157
 #define __NR_arch_prctl             158
+#define __NR_chroot                 161
 #define __NR_mount                  165
 #define __NR_umount2                166
 #define __NR_reboot                 169

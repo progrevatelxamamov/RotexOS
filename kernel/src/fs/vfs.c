@@ -513,8 +513,6 @@ void tty_console_push_char(char c) {
         g_tty_rx_head = next;
         spin_unlock_irqrestore(&g_tty_lock, irq);
         ksem_signal(&g_tty_sem);
-        /* Local echo to console */
-        klog_putc(c);
         return;
     }
     spin_unlock_irqrestore(&g_tty_lock, irq);
