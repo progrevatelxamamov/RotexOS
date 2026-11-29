@@ -27,6 +27,14 @@
 #include <rotex/string.h>
 #include <rotex/klog.h>
 #include <limine.h>
+#include <lwip/init.h>
+#include <lwip/netif.h>
+#include <lwip/pbuf.h>
+#include <lwip/etharp.h>
+#include <lwip/ip4_addr.h>
+#include <lwip/dhcp.h>
+#include <lwip/timeouts.h>
+#include <netif/ethernet.h>
 
 /* ==========================================================================
  * 1. STORAGE SUBSYSTEM (Ring-3 `.sys` Disk Queues + MBR/GPT + Arch Root Mount)
@@ -285,9 +293,13 @@ block_device_t *storage_register_ring3_disk(const char *name, uint32_t sector_si
 }
 
 void storage_automount_arch_root(void) {
+    static bool s_arch_mounted = false;
+    static bool s_efi_mounted  = false;
+
     block_device_t *bdev;
     list_for_each_entry(bdev, &g_block_devices, node) {
-        if (ext4_try_mount(bdev, "/mnt/arch") == 0) {
+        if (!s_arch_mounted && ext4_try_mount(bdev, "/mnt/arch") == 0) {
+            s_arch_mounted = true;
             /* Link `/mnt/arch/usr`, `/mnt/arch/lib64`, `/mnt/arch/etc` if present so
              * Arch Linux binaries & KDE Plasma 6 Wayland run out of the box! */
             vfs_node_t *arch_usr = NULL;
@@ -309,9 +321,14 @@ void storage_automount_arch_root(void) {
                 }
             }
             klog(KLOG_NOTICE, "storage",
-                 "Arch Linux Ext4 rootfs discovered on /dev/%s and grafted onto /mnt/arch, /usr, /lib64!",
+                 "Arch Linux Ext4 rootfs discovered on /dev/%s via lwext4 and grafted onto /mnt/arch, /usr, /lib64!",
                  bdev->name);
-            return;
+            continue;
+        }
+
+        /* Also auto-mount UEFI System Partition / FAT32 USB partition onto `/boot/efi` via FatFs */
+        if (!s_efi_mounted && bdev->parent_disk != NULL && fat_try_mount(bdev, "/boot/efi") == 0) {
+            s_efi_mounted = true;
         }
     }
 }
@@ -805,20 +822,90 @@ int usb_format_proc_devices(char *buf, size_t max_len) {
 }
 
 /* ==========================================================================
- * 5. NETWORK SUBSYSTEM (NIC Registry, Loopback, ARP, IPv4, ICMP Echo)
+ * 5. NETWORK SUBSYSTEM Powered by `lwIP` (Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP)
  * ========================================================================== */
 
 #define MAX_NICS 8
-static struct net_nic_registration g_nics[MAX_NICS];
+struct rotex_nic_slot {
+    struct net_nic_registration reg;
+    struct netif                lwip_nif;
+    bool                        lwip_attached;
+    uint64_t                    rx_packets;
+    uint64_t                    rx_bytes;
+    uint64_t                    tx_packets;
+    uint64_t                    tx_bytes;
+};
+
+static struct rotex_nic_slot g_nics[MAX_NICS];
 static size_t g_nic_count = 0;
 static spinlock_t g_net_lock = SPINLOCK_INIT;
+static uint32_t g_lwip_prng = 0x9E3779B9U;
+
+u32_t sys_now(void) {
+    return (u32_t)(time_nanoseconds_since_boot() / 1000000ULL);
+}
+
+uint32_t lwip_rotex_rand(void) {
+    uint32_t x = g_lwip_prng ^ (uint32_t)time_nanoseconds_since_boot();
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_lwip_prng = x;
+    return x;
+}
+
+static err_t rotex_lwip_linkoutput(struct netif *netif, struct pbuf *p) {
+    struct rotex_nic_slot *slot = netif ? (struct rotex_nic_slot *)netif->state : NULL;
+    if (!slot) return ERR_IF;
+
+    if (slot->reg.tx_ring_va && p->tot_len <= 1536) {
+        struct net_tx_rx_ring_entry *txe = (struct net_tx_rx_ring_entry *)slot->reg.tx_ring_va;
+        if (__atomic_load_n(&txe->status, __ATOMIC_ACQUIRE) == 0 && txe->pkt_va) {
+            pbuf_copy_partial(p, (void *)txe->pkt_va, p->tot_len, 0);
+            txe->length = p->tot_len;
+            __atomic_store_n(&txe->status, 1, __ATOMIC_RELEASE);
+        }
+    }
+    slot->tx_packets++;
+    slot->tx_bytes += p->tot_len;
+    return ERR_OK;
+}
+
+static err_t rotex_lwip_netif_init(struct netif *netif) {
+    struct rotex_nic_slot *slot = (struct rotex_nic_slot *)netif->state;
+    netif->name[0] = 'e';
+    netif->name[1] = 'n';
+    netif->output     = etharp_output;
+    netif->linkoutput = rotex_lwip_linkoutput;
+    netif->mtu        = slot->reg.mtu ? slot->reg.mtu : 1500;
+    netif->hwaddr_len = ETH_HWADDR_LEN;
+    memcpy(netif->hwaddr, slot->reg.mac, 6);
+    netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP |
+                   NETIF_FLAG_LINK_UP   | NETIF_FLAG_UP;
+    return ERR_OK;
+}
+
+static void lwip_timer_daemon(void *arg) {
+    (void)arg;
+    for (;;) {
+        sched_sleep_ms(100);
+        uint64_t irq = spin_lock_irqsave(&g_net_lock);
+        sys_check_timeouts();
+        spin_unlock_irqrestore(&g_net_lock, irq);
+    }
+}
 
 void net_subsys_init(void) {
-    /* Register `lo` loopback interface (127.0.0.1/8) */
-    strlcpy(g_nics[0].name, "lo", sizeof(g_nics[0].name));
-    g_nics[0].mtu = 65535;
+    lwip_init();
+
+    strlcpy(g_nics[0].reg.name, "lo", sizeof(g_nics[0].reg.name));
+    g_nics[0].reg.mtu = 65535;
     g_nic_count = 1;
-    klog(KLOG_INFO, "net", "Network stack online (lo + Ethernet/ARP/IPv4/ICMP/UDP/TCP/AF_UNIX)");
+
+    thread_t *nt = kthread_create("lwip_tmr", lwip_timer_daemon, NULL, SCHED_PRIO_DEFAULT);
+    if (nt) sched_enqueue(nt);
+
+    klog(KLOG_INFO, "lwip", "lwIP TCP/IP stack online (lo + Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP/DNS)");
 }
 
 int net_register_ring3_nic(const struct net_nic_registration *reg) {
@@ -829,11 +916,28 @@ int net_register_ring3_nic(const struct net_nic_registration *reg) {
         return -ENOSPC;
     }
     int idx = (int)g_nic_count++;
-    g_nics[idx] = *reg;
+    memset(&g_nics[idx], 0, sizeof(g_nics[idx]));
+    g_nics[idx].reg = *reg;
+
+    ip4_addr_t ipaddr, netmask, gw;
+    IP4_ADDR(&ipaddr,  10, 0, 2, 14 + idx);
+    IP4_ADDR(&netmask, 255, 255, 255, 0);
+    IP4_ADDR(&gw,      10, 0, 2, 2);
+
+    if (netif_add(&g_nics[idx].lwip_nif, &ipaddr, &netmask, &gw,
+                  &g_nics[idx], rotex_lwip_netif_init, ethernet_input) != NULL) {
+        g_nics[idx].lwip_attached = true;
+        if (idx == 1) {
+            netif_set_default(&g_nics[idx].lwip_nif);
+        }
+        netif_set_up(&g_nics[idx].lwip_nif);
+        netif_set_link_up(&g_nics[idx].lwip_nif);
+        dhcp_start(&g_nics[idx].lwip_nif);
+    }
     spin_unlock_irqrestore(&g_net_lock, irq);
 
-    klog(KLOG_INFO, "net",
-         "Registered Ring-3 NIC '%s' MAC=%02x:%02x:%02x:%02x:%02x:%02x MTU=%u",
+    klog(KLOG_INFO, "lwip",
+         "Registered Ring-3 NIC '%s' MAC=%02x:%02x:%02x:%02x:%02x:%02x MTU=%u (lwIP DHCP started)",
          reg->name,
          reg->mac[0], reg->mac[1], reg->mac[2],
          reg->mac[3], reg->mac[4], reg->mac[5],
@@ -842,12 +946,27 @@ int net_register_ring3_nic(const struct net_nic_registration *reg) {
 }
 
 void net_rx_packet(int nic_id, const void *frame, size_t len) {
-    (void)nic_id;
-    if (!frame || len < 14) return;
-    /* Basic Ethernet II header parsing for ARP (0x0806) and IPv4 (0x0800) */
-    const uint8_t *eth = frame;
-    uint16_t ethertype = ((uint16_t)eth[12] << 8) | eth[13];
-    (void)ethertype;
+    if (!frame || len < 14 || len > 1536) return;
+    if (nic_id < 0 || (size_t)nic_id >= g_nic_count) return;
+
+    uint8_t kpkt[1536];
+    if (copy_from_user(kpkt, frame, len) < 0) return;
+
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    struct rotex_nic_slot *slot = &g_nics[nic_id];
+    slot->rx_packets++;
+    slot->rx_bytes += len;
+
+    if (slot->lwip_attached) {
+        struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
+        if (p) {
+            pbuf_take(p, kpkt, (u16_t)len);
+            if (slot->lwip_nif.input(p, &slot->lwip_nif) != ERR_OK) {
+                pbuf_free(p);
+            }
+        }
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
 }
 
 int net_format_proc_dev(char *buf, size_t max_len) {
@@ -855,14 +974,20 @@ int net_format_proc_dev(char *buf, size_t max_len) {
                      "Inter-|   Receive                                                |  Transmit\n"
                      " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n");
     uint64_t irq = spin_lock_irqsave(&g_net_lock);
-    for (size_t i = 0; i < g_nic_count && (size_t)n + 128 < max_len; i++) {
+    for (size_t i = 0; i < g_nic_count && (size_t)n + 160 < max_len; i++) {
+        const struct net_nic_registration *r = &g_nics[i].reg;
+        uint32_t ip4 = g_nics[i].lwip_attached ? ip4_addr_get_u32(netif_ip4_addr(&g_nics[i].lwip_nif)) : 0x0100007FU;
         n += snprintf(buf + n, max_len - (size_t)n,
-                      "%6s:       0       0    0    0    0     0          0         0        0       0  "
-                      "[MAC %02x:%02x:%02x:%02x:%02x:%02x MTU=%u]\n",
-                      g_nics[i].name,
-                      g_nics[i].mac[0], g_nics[i].mac[1], g_nics[i].mac[2],
-                      g_nics[i].mac[3], g_nics[i].mac[4], g_nics[i].mac[5],
-                      g_nics[i].mtu ? g_nics[i].mtu : 1500);
+                      "%6s: %7llu %7llu    0    0    0     0          0         0 %8llu %7llu  "
+                      "[MAC %02x:%02x:%02x:%02x:%02x:%02x IP=%u.%u.%u.%u]\n",
+                      r->name,
+                      (unsigned long long)g_nics[i].rx_bytes,
+                      (unsigned long long)g_nics[i].rx_packets,
+                      (unsigned long long)g_nics[i].tx_bytes,
+                      (unsigned long long)g_nics[i].tx_packets,
+                      r->mac[0], r->mac[1], r->mac[2],
+                      r->mac[3], r->mac[4], r->mac[5],
+                      ip4 & 0xFF, (ip4 >> 8) & 0xFF, (ip4 >> 16) & 0xFF, (ip4 >> 24) & 0xFF);
     }
     spin_unlock_irqrestore(&g_net_lock, irq);
     return n;

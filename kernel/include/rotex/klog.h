@@ -21,6 +21,7 @@ typedef enum {
 } klog_level_t;
 
 void klog_early_init(void);
+bool klog_has_serial(void);
 void klog_fb_init(struct limine_framebuffer *fb);
 void klog_write_raw(const char *str, size_t len);
 void klog_putc(char c);

@@ -56,6 +56,39 @@ clone_repo_commit \
     flanterm \
     af9ee5487a193d41a25f79adce29f8541449b8b0
 
+clone_repo_commit \
+    https://github.com/gkostka/lwext4.git \
+    lwext4 \
+    b2d8fe025940cf4091fc40334aedd64d56034cdc
+
+clone_repo_commit \
+    https://github.com/lwip-tcpip/lwip.git \
+    lwip \
+    a33328d0ee94ad4d4656dcf80cc60b83cba941e2
+
+clone_repo_commit \
+    https://github.com/zephyrproject-rtos/fatfs.git \
+    fatfs \
+    4f60a12c58c3de4246857ad87c40239ecd93349b
+
+# Sparse-checkout coreboot's battle-tested libpayload USB & Storage stacks + commonlib BSD headers
+if test ! -f "libpayload-usb/drivers/usb/xhci.c" || test ! -f "libpayload-usb/commonlib/bsd/include/commonlib/bsd/helpers.h"; then
+    rm -rf libpayload-usb
+    git clone --depth=1 --filter=blob:none --sparse https://github.com/coreboot/coreboot.git libpayload-usb
+    git -C libpayload-usb sparse-checkout set \
+        payloads/libpayload/drivers/usb \
+        payloads/libpayload/drivers/storage \
+        payloads/libpayload/drivers/i8042 \
+        payloads/libpayload/drivers/serial \
+        payloads/libpayload/include \
+        src/commonlib/bsd/include
+    mv libpayload-usb/payloads/libpayload/drivers libpayload-usb/drivers
+    mv libpayload-usb/payloads/libpayload/include libpayload-usb/include
+    mkdir -p libpayload-usb/commonlib/bsd
+    mv libpayload-usb/src/commonlib/bsd/include libpayload-usb/commonlib/bsd/include
+    rm -rf libpayload-usb/payloads libpayload-usb/src libpayload-usb/.git
+fi
+
 touch .deps-obtained
 
 printf "\nDependencies obtained successfully.\n"

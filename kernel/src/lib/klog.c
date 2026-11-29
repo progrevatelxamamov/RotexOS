@@ -41,6 +41,24 @@ static void serial_putc(char c) {
 }
 
 void klog_early_init(void) {
+    /* Probe if a real 16550A UART exists at 0x3F8 (modern PCs without COM1 read 0xFF) */
+    if (inb(COM1_PORT + 5) == 0xFF && inb(COM1_PORT + 6) == 0xFF) {
+        g_serial_ready = false;
+        return;
+    }
+
+    /* Scratchpad register (offset +7) R/W hardware verification */
+    outb(COM1_PORT + 7, 0x5A);
+    if (inb(COM1_PORT + 7) != 0x5A) {
+        g_serial_ready = false;
+        return;
+    }
+    outb(COM1_PORT + 7, 0xA5);
+    if (inb(COM1_PORT + 7) != 0xA5) {
+        g_serial_ready = false;
+        return;
+    }
+
     outb(COM1_PORT + 1, 0x00); /* Disable UART interrupts */
     outb(COM1_PORT + 3, 0x80); /* Enable DLAB */
     outb(COM1_PORT + 0, 0x01); /* 115200 baud (divisor 1) */
@@ -48,7 +66,16 @@ void klog_early_init(void) {
     outb(COM1_PORT + 3, 0x03); /* 8 bits, no parity, one stop bit */
     outb(COM1_PORT + 2, 0xC7); /* Enable FIFO, clear, 14-byte threshold */
     outb(COM1_PORT + 4, 0x0B); /* IRQs enabled, RTS/DSR set */
+
+    if (inb(COM1_PORT + 5) == 0xFF) {
+        g_serial_ready = false;
+        return;
+    }
     g_serial_ready = true;
+}
+
+bool klog_has_serial(void) {
+    return g_serial_ready;
 }
 
 void klog_fb_init(struct limine_framebuffer *fb) {

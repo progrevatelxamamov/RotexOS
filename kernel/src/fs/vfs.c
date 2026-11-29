@@ -577,7 +577,8 @@ static int dev_tty_ioctl(vfs_node_t *n, unsigned long req, unsigned long arg) {
 static short dev_tty_poll(vfs_node_t *n, short events) {
     (void)n;
     short rev = POLLOUT | POLLWRNORM;
-    if (g_tty_rx_head != g_tty_rx_tail || (inb(0x3F8 + 5) & 0x01)) {
+    bool com1_rx = klog_has_serial() && ({ uint8_t lsr = inb(0x3F8 + 5); lsr != 0xFF && (lsr & 0x01); });
+    if (g_tty_rx_head != g_tty_rx_tail || com1_rx) {
         rev |= POLLIN | POLLRDNORM;
     }
     return rev & events;

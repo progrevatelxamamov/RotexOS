@@ -173,6 +173,10 @@ static inline uint32_t drv_inl(uint16_t port) {
     return v;
 }
 
+static inline void drv_io_wait(void) {
+    __asm__ volatile("outb %%al, $0x80" : : "a"(0));
+}
+
 static inline void drv_pause(void) {
     __asm__ volatile("pause" ::: "memory");
 }

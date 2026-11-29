@@ -70,13 +70,24 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent) {
     reg.mac[4] = (uint8_t)(rah & 0xFF);
     reg.mac[5] = (uint8_t)((rah >> 8) & 0xFF);
 
-    /* Allocate RX/TX descriptor rings & packet buffers */
+    /* Allocate RX/TX descriptor rings, packet buffers, & lwIP TX IPC slot */
     dma_addr_t dma_pa = 0;
-    uint8_t *dma_va = dma_alloc_coherent(pdev, 32768, &dma_pa, 0);
+    uint8_t *dma_va = dma_alloc_coherent(pdev, 40960, &dma_pa, 0);
     if (!dma_va) return -1;
-    drv_memset(dma_va, 0, 32768);
+    drv_memset(dma_va, 0, 40960);
+
+    struct net_tx_rx_ring_entry {
+        volatile uint32_t status;
+        uint32_t          length;
+        uint64_t          pkt_va;
+        uint64_t          pkt_pa;
+    } *lwip_tx_slot = (void *)(dma_va + 0x1800);
+    lwip_tx_slot->pkt_va = (uint64_t)(dma_va + 0x7000);
+    lwip_tx_slot->pkt_pa = dma_pa + 0x7000;
+    reg.tx_ring_va = (uint64_t)lwip_tx_slot;
 
     struct e1000_rx_desc *rx_ring = (struct e1000_rx_desc *)(dma_va + 0x0000);
+    struct e1000_tx_desc *tx_ring = (struct e1000_tx_desc *)(dma_va + 0x1000);
     for (int r = 0; r < 8; r++) {
         rx_ring[r].addr = dma_pa + 0x2000 + (uint64_t)r * 2048ULL;
     }
@@ -100,12 +111,27 @@ static int e1000_probe(struct pci_dev *pdev, const struct pci_device_id *ent) {
                                    (uint64_t)&reg, 0, 0, 0);
     drv_log("e1000.sys", "Intel PRO/1000 Gigabit NIC online via Linux pci_driver shim");
 
-    /* Poll/IRQ RX loop forwarding Ethernet frames to kernel network stack */
+    /* Poll/IRQ RX/TX loop forwarding Ethernet frames between e1000 & kernel lwIP stack */
     int irq_slot = drv_irq_subscribe_pci(pdev->pci_index);
     uint32_t rx_cur = 0;
+    uint32_t tx_cur = 0;
     for (;;) {
-        if (irq_slot >= 0) drv_irq_wait(irq_slot, 50);
-        else drv_sleep_ms(50);
+        if (irq_slot >= 0) drv_irq_wait(irq_slot, 20);
+        else drv_sleep_ms(20);
+
+        if (__atomic_load_n(&lwip_tx_slot->status, __ATOMIC_ACQUIRE) == 1) {
+            uint16_t tlen = (uint16_t)lwip_tx_slot->length;
+            if (tlen > 0 && tlen <= 1536) {
+                tx_ring[tx_cur].addr   = lwip_tx_slot->pkt_pa;
+                tx_ring[tx_cur].length = tlen;
+                tx_ring[tx_cur].cmd    = (1U << 0) | (1U << 1) | (1U << 3); /* EOP | IFCS | RS */
+                tx_ring[tx_cur].status = 0;
+                tx_cur = (tx_cur + 1) % 8;
+                writel(tx_cur, mmio + E1000_TDT);
+                while (!(tx_ring[(tx_cur + 7) % 8].status & 0x01U)) drv_pause();
+            }
+            __atomic_store_n(&lwip_tx_slot->status, 0, __ATOMIC_RELEASE);
+        }
 
         while (rx_ring[rx_cur].status & 0x01U) {
             uint16_t pkt_len = rx_ring[rx_cur].length;

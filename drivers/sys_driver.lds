@@ -18,13 +18,11 @@ SECTIONS
         *(.rodata .rodata.*)
     } :text
 
-    .elfmeta : {
-        *(.dynsym)
-        *(.dynstr)
-        *(.gnu.hash)
-        *(.hash)
-        *(.rela.dyn .rela.*)
-    } :text
+    .dynsym  : { *(.dynsym) } :text
+    .dynstr  : { *(.dynstr) } :text
+    .gnu.hash : { *(.gnu.hash) } :text
+    .hash    : { *(.hash) } :text
+    .rela.dyn : { *(.rela.dyn .rela.*) } :text
 
     .data : ALIGN(0x1000) {
         *(.got .got.*)

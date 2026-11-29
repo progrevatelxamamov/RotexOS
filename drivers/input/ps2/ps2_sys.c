@@ -1,11 +1,9 @@
 /*
  * RotexOS - `ps2.sys` Ring-3 i8042 PS/2 Keyboard & Mouse Input Driver
  *
- * Subscribes to ISA IRQ 1 (Keyboard) and IRQ 12 (PS/2 Aux Mouse), translates
- * Set-1 scancodes into BOTH:
- *   1. Linux `evdev` events (`/dev/input/event0` & `/dev/input/event1`) for
- *      `libinput` / `KWin6` Wayland compositor input
- *   2. Interactive ASCII TTY console input (`/dev/console`, `/dev/tty1`)!
+ * Uses coreboot/libpayload i8042 hardware presence & self-test validation
+ * (`status != 0xFF`, controller disable/flush/probe) so modern USB-only PCs
+ * without a legacy 8042 controller exit cleanly instead of reading `0xFF`!
  */
 
 #include <rotex_drv_sdk.h>
@@ -29,22 +27,42 @@ static void emit_evdev(int dev_id, uint16_t type, uint16_t code, int32_t value) 
     drv_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_INPUT, 0, (uint64_t)dev_id, type, packed);
 }
 
+static bool i8042_wait_ibf_clear(void) {
+    for (int i = 0; i < 10000; i++) {
+        uint8_t st = drv_inb(0x64);
+        if (st == 0xFF) return false;
+        if (!(st & 0x02U)) return true;
+        drv_io_wait();
+    }
+    return false;
+}
+
 int ps2_driver_main(void) {
+    /* Coreboot libpayload check: if status port 0x64 returns 0xFF, no 8042 exists! */
+    uint8_t init_st = drv_inb(0x64);
+    if (init_st == 0xFF || !i8042_wait_ibf_clear()) {
+        drv_log("ps2.sys", "No legacy i8042 controller present (USB HID active)");
+        return 0;
+    }
+
     int kbd_ev = (int)drv_syscall5(SYS_ROTEX_SUBSYS_REGISTER, SUBSYS_INPUT,
                                    (uint64_t)"AT Translated Set 2 keyboard", 0, 1, 0);
     int mse_ev = (int)drv_syscall5(SYS_ROTEX_SUBSYS_REGISTER, SUBSYS_INPUT,
                                    (uint64_t)"ImPS/2 Generic Wheel Mouse", 1, 0, 0);
 
     /* Flush i8042 output buffer */
-    for (int i = 0; i < 32 && (drv_inb(0x64) & 0x01); i++) {
+    for (int i = 0; i < 64; i++) {
+        uint8_t st = drv_inb(0x64);
+        if (st == 0xFF || !(st & 0x01U)) break;
         (void)drv_inb(0x60);
     }
 
     /* Enable PS/2 Auxiliary mouse port & data reporting */
-    drv_outb(0x64, 0xA8);
-    drv_outb(0x64, 0xD4);
-    drv_outb(0x60, 0xF4);
-    (void)drv_inb(0x60);
+    if (i8042_wait_ibf_clear()) drv_outb(0x64, 0xA8);
+    if (i8042_wait_ibf_clear()) drv_outb(0x64, 0xD4);
+    if (i8042_wait_ibf_clear()) drv_outb(0x60, 0xF4);
+    drv_sleep_ms(2);
+    if (drv_inb(0x64) & 0x01U) (void)drv_inb(0x60);
 
     int irq_kbd = drv_irq_subscribe_isa(1);
     (void)drv_irq_subscribe_isa(12);
@@ -58,27 +76,29 @@ int ps2_driver_main(void) {
     for (;;) {
         drv_irq_wait(irq_kbd, 20);
 
-        while (drv_inb(0x64) & 0x01) {
+        for (int guard = 0; guard < 64; guard++) {
             uint8_t status = drv_inb(0x64);
-            uint8_t data   = drv_inb(0x60);
+            if (status == 0xFF || !(status & 0x01U)) break;
+            uint8_t data = drv_inb(0x60);
+            if (data == 0xFF || data == 0xFE || data == 0xFA || data == 0xAA) continue;
 
-            if (status & 0x20) {
+            if (status & 0x20U) {
                 /* PS/2 Mouse byte */
-                if (midx == 0 && !(data & 0x08)) continue;
+                if (midx == 0 && !(data & 0x08U)) continue;
                 mpkt[midx++] = data;
                 if (midx == 3) {
                     midx = 0;
-                    int32_t dx = (int32_t)mpkt[1] - ((mpkt[0] & 0x10) ? 256 : 0);
-                    int32_t dy = -((int32_t)mpkt[2] - ((mpkt[0] & 0x20) ? 256 : 0));
+                    int32_t dx = (int32_t)mpkt[1] - ((mpkt[0] & 0x10U) ? 256 : 0);
+                    int32_t dy = -((int32_t)mpkt[2] - ((mpkt[0] & 0x20U) ? 256 : 0));
                     if (dx != 0) emit_evdev(mse_ev, EV_REL, REL_X, dx);
                     if (dy != 0) emit_evdev(mse_ev, EV_REL, REL_Y, dy);
-                    emit_evdev(mse_ev, EV_KEY, BTN_LEFT,  (mpkt[0] & 0x01) ? 1 : 0);
-                    emit_evdev(mse_ev, EV_KEY, BTN_RIGHT, (mpkt[0] & 0x02) ? 1 : 0);
+                    emit_evdev(mse_ev, EV_KEY, BTN_LEFT,  (mpkt[0] & 0x01U) ? 1 : 0);
+                    emit_evdev(mse_ev, EV_KEY, BTN_RIGHT, (mpkt[0] & 0x02U) ? 1 : 0);
                     emit_evdev(mse_ev, EV_SYN, SYN_REPORT, 0);
                 }
             } else {
-                /* PS/2 Keyboard Set-1 scancode (Linux KEY_* codes match Set-1 1..88!) */
-                if (data == 0xE0) continue;
+                /* PS/2 Keyboard Set-1 scancode */
+                if (data == 0xE0U) continue;
                 bool released = (data & 0x80U) != 0;
                 uint8_t code  = data & 0x7FU;
 
