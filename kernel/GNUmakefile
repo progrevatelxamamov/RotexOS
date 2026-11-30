@@ -219,6 +219,21 @@ ifeq ($(call LD_HAS_FLAG,-no-pie),1)
         -Wl,-no-pie
 endif
 
+# Ensure all required external libraries (freestanding-c-hdrs, cc-runtime,
+# limine-protocol, uacpi, flanterm, lwext4, lwip, fatfs, libpayload-usb) are
+# fetched automatically before globbing SRCFILES or compiling, unless we are
+# only running `clean` or `distclean`.
+ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
+    override _ENSURE_DEPS := $(shell \
+        if [ ! -f .deps-obtained ] || \
+           [ ! -f lwext4/include/ext4.h ] || \
+           [ ! -f lwip/src/include/lwip/init.h ] || \
+           [ ! -f fatfs/include/ff.h ] || \
+           [ ! -f libpayload-usb/drivers/usb/xhci.c ]; then \
+            ./get-deps >&2; \
+        fi)
+endif
+
 # Use "find" to glob all *.c, *.S, and *.asm files in the tree and obtain the
 # object and header dependency file names.
 override SRCFILES := $(shell find -L src cc-runtime/src uacpi/source flanterm/src lwext4/src -type f 2>/dev/null | LC_ALL=C sort) \
