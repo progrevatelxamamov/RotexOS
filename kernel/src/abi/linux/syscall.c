@@ -25,6 +25,7 @@
 
 #include <abi/linux/syscall.h>
 #include <sys/sys_drv.h>
+#include <subsys/subsys.h>
 #include <exec/elf.h>
 #include <fs/vfs.h>
 #include <mm/vmm.h>
@@ -991,7 +992,22 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             return 0;
         }
 
+        case __NR_mount: {
+            char src[VFS_PATH_MAX], dst[VFS_PATH_MAX];
+            src[0] = '\0'; dst[0] = '\0';
+            if (a1) strncpy_from_user(src, (const char *)a1, sizeof(src));
+            if (a2) strncpy_from_user(dst, (const char *)a2, sizeof(dst));
+            if (src[0] && dst[0] && strncmp(src, "/dev/", 5) == 0) {
+                return storage_mount_block_by_name(src, dst);
+            }
+            return 0;
+        }
+
+        case __NR_umount2:
+            return 0;
+
         case __NR_reboot: {
+            if (a3 == 0xD000FCE2ULL) return acpi_suspend_s3(); /* LINUX_REBOOT_CMD_SW_SUSPEND */
             if (a3 == 0x4321FEDCULL) acpi_poweroff();
             acpi_reboot();
             return 0;

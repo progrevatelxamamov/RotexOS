@@ -729,6 +729,242 @@ static const struct vfs_ops g_dev_urandom_ops = { .read = dev_urandom_read, .wri
 static const struct vfs_ops g_dev_tty_ops     = { .read = dev_tty_read,     .write = dev_tty_write,  .ioctl = dev_tty_ioctl, .poll = dev_tty_poll };
 
 /* ==========================================================================
+ * Pseudo-Terminal Subsystem (`/dev/ptmx` + `/dev/pts/0..15`)
+ * Enables `tmux`, `screen`, `mc`, `sshd`, and Wayland terminal emulators!
+ * ========================================================================== */
+
+#define MAX_PTY_PAIRS 16
+#define PTY_RING_CAP  8192
+
+struct pty_pair {
+    bool                 allocated;
+    bool                 locked;
+    int                  index;
+    spinlock_t           lock;
+    struct linux_termios termios;
+    uint16_t             ws_row, ws_col, ws_xpixel, ws_ypixel;
+    pid_t                fg_pgrp;
+
+    /* Master -> Slave (`m2s`, keyboard input into terminal shell) */
+    uint8_t              m2s_buf[PTY_RING_CAP];
+    size_t               m2s_head, m2s_tail, m2s_used;
+    ksemaphore_t         m2s_sem;
+
+    /* Slave -> Master (`s2m`, terminal output rendered by emulator) */
+    uint8_t              s2m_buf[PTY_RING_CAP];
+    size_t               s2m_head, s2m_tail, s2m_used;
+    ksemaphore_t         s2m_sem;
+
+    volatile uint32_t    master_open;
+};
+
+static struct pty_pair g_ptys[MAX_PTY_PAIRS];
+
+static void pty_ring_push(uint8_t *ring, size_t *head, size_t *used, uint8_t b) {
+    if (*used < PTY_RING_CAP) {
+        ring[*head] = b;
+        *head = (*head + 1) % PTY_RING_CAP;
+        (*used)++;
+    }
+}
+
+static ssize_t pty_master_read(vfs_node_t *n, void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    uint8_t *dst = buf;
+    size_t got = 0;
+    for (;;) {
+        uint64_t irq = spin_lock_irqsave(&p->lock);
+        while (got < len && p->s2m_used > 0) {
+            dst[got++] = p->s2m_buf[p->s2m_tail];
+            p->s2m_tail = (p->s2m_tail + 1) % PTY_RING_CAP;
+            p->s2m_used--;
+        }
+        spin_unlock_irqrestore(&p->lock, irq);
+        if (got > 0) return (ssize_t)got;
+        if (flags & O_NONBLOCK) return -EAGAIN;
+        ksem_wait_timeout(&p->s2m_sem, 25);
+    }
+}
+
+static ssize_t pty_master_write(vfs_node_t *n, const void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o; (void)flags;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    const uint8_t *src = buf;
+    bool icrnl = (p->termios.c_iflag & 0x0100U) != 0;
+    bool echo  = (p->termios.c_lflag & 0x0008U) != 0;
+
+    uint64_t irq = spin_lock_irqsave(&p->lock);
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = src[i];
+        if (c == '\r' && icrnl) c = '\n';
+        pty_ring_push(p->m2s_buf, &p->m2s_head, &p->m2s_used, c);
+        if (echo) {
+            if (c == '\n') pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, '\r');
+            pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, c);
+        }
+    }
+    spin_unlock_irqrestore(&p->lock, irq);
+    ksem_signal(&p->m2s_sem);
+    if (echo) ksem_signal(&p->s2m_sem);
+    return (ssize_t)len;
+}
+
+static ssize_t pty_slave_read(vfs_node_t *n, void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    uint8_t *dst = buf;
+    size_t got = 0;
+    for (;;) {
+        uint64_t irq = spin_lock_irqsave(&p->lock);
+        while (got < len && p->m2s_used > 0) {
+            uint8_t c = p->m2s_buf[p->m2s_tail];
+            p->m2s_tail = (p->m2s_tail + 1) % PTY_RING_CAP;
+            p->m2s_used--;
+            dst[got++] = c;
+            if ((p->termios.c_lflag & 0x0002U) && c == '\n') break;
+        }
+        bool m_closed = (p->master_open == 0);
+        spin_unlock_irqrestore(&p->lock, irq);
+        if (got > 0 || m_closed) return (ssize_t)got;
+        if (flags & O_NONBLOCK) return -EAGAIN;
+        ksem_wait_timeout(&p->m2s_sem, 25);
+    }
+}
+
+static ssize_t pty_slave_write(vfs_node_t *n, const void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o; (void)flags;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    const uint8_t *src = buf;
+    bool onlcr = (p->termios.c_oflag & 0x0004U) != 0;
+
+    uint64_t irq = spin_lock_irqsave(&p->lock);
+    for (size_t i = 0; i < len; i++) {
+        if (src[i] == '\n' && onlcr) {
+            pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, '\r');
+        }
+        pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, src[i]);
+    }
+    spin_unlock_irqrestore(&p->lock, irq);
+    ksem_signal(&p->s2m_sem);
+    return (ssize_t)len;
+}
+
+static int pty_common_ioctl(vfs_node_t *n, unsigned long req, unsigned long arg) {
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -ENOTTY;
+    if (req == 0x80045430UL && arg) { /* TIOCGPTN */
+        uint32_t num = (uint32_t)p->index;
+        return copy_to_user((void *)arg, &num, 4);
+    }
+    if (req == 0x40045431UL) { /* TIOCSPTLCK */
+        p->locked = false;
+        return 0;
+    }
+    if (req == 0x5413UL && arg) { /* TIOCGWINSZ */
+        uint16_t wsz[4] = { p->ws_row, p->ws_col, p->ws_xpixel, p->ws_ypixel };
+        return copy_to_user((void *)arg, wsz, sizeof(wsz));
+    }
+    if (req == 0x5414UL && arg) { /* TIOCSWINSZ */
+        uint16_t wsz[4];
+        if (copy_from_user(wsz, (const void *)arg, sizeof(wsz)) == 0) {
+            p->ws_row = wsz[0]; p->ws_col = wsz[1]; p->ws_xpixel = wsz[2]; p->ws_ypixel = wsz[3];
+        }
+        return 0;
+    }
+    if (req == 0x5401UL && arg) { /* TCGETS */
+        return copy_to_user((void *)arg, &p->termios, sizeof(p->termios));
+    }
+    if ((req == 0x5402UL || req == 0x5403UL || req == 0x5404UL) && arg) {
+        return copy_from_user(&p->termios, (const void *)arg, sizeof(p->termios));
+    }
+    if (req == 0x540FUL && arg) {
+        int pg = (int)p->fg_pgrp;
+        return copy_to_user((void *)arg, &pg, 4);
+    }
+    if (req == 0x5410UL && arg) {
+        int pg = 1;
+        if (copy_from_user(&pg, (const void *)arg, 4) == 0) p->fg_pgrp = pg;
+        return 0;
+    }
+    if (req == 0x540EUL) return 0; /* TIOCSCTTY */
+    return -ENOTTY;
+}
+
+static short pty_master_poll(vfs_node_t *n, short events) {
+    struct pty_pair *p = n->fs_private;
+    short rev = POLLOUT | POLLWRNORM;
+    if (p && p->s2m_used > 0) rev |= POLLIN | POLLRDNORM;
+    return rev & events;
+}
+
+static short pty_slave_poll(vfs_node_t *n, short events) {
+    struct pty_pair *p = n->fs_private;
+    short rev = POLLOUT | POLLWRNORM;
+    if (p && p->m2s_used > 0) rev |= POLLIN | POLLRDNORM;
+    if (p && p->master_open == 0) rev |= POLLHUP;
+    return rev & events;
+}
+
+static int pty_master_close(vfs_node_t *n) {
+    struct pty_pair *p = n->fs_private;
+    if (p) {
+        p->master_open = 0;
+        p->allocated = false;
+        ksem_signal(&p->m2s_sem);
+    }
+    return 0;
+}
+
+static const struct vfs_ops g_pty_master_ops = {
+    .read = pty_master_read, .write = pty_master_write, .ioctl = pty_common_ioctl,
+    .poll = pty_master_poll, .close = pty_master_close,
+};
+
+static const struct vfs_ops g_pty_slave_ops = {
+    .read = pty_slave_read, .write = pty_slave_write, .ioctl = pty_common_ioctl,
+    .poll = pty_slave_poll,
+};
+
+static int ptmx_allocate_master(file_desc_t **out_fd, uint32_t flags) {
+    for (int i = 0; i < MAX_PTY_PAIRS; i++) {
+        if (!g_ptys[i].allocated) {
+            struct pty_pair *p = &g_ptys[i];
+            memset(p, 0, sizeof(*p));
+            p->allocated = true;
+            p->index = i;
+            spinlock_init(&p->lock);
+            ksem_init(&p->m2s_sem, 0);
+            ksem_init(&p->s2m_sem, 0);
+            p->termios = g_tty_termios;
+            p->ws_row = 30; p->ws_col = 100; p->ws_xpixel = 800; p->ws_ypixel = 480;
+            p->fg_pgrp = 1;
+            p->master_open = 1;
+
+            char pts_name[24];
+            snprintf(pts_name, sizeof(pts_name), "pts/%d", i);
+            devfs_register_device(pts_name, S_IFCHR | 0620, (136ULL << 8) | i, &g_pty_slave_ops, p);
+
+            vfs_node_t *mnode = alloc_vnode("ptmx", S_IFCHR | 0666, &g_pty_master_ops);
+            file_desc_t *fd = kzalloc(sizeof(file_desc_t));
+            if (!mnode || !fd) return -ENOMEM;
+            mnode->fs_private = p;
+            fd->type = FD_TYPE_VNODE;
+            fd->flags = flags;
+            fd->vnode = mnode;
+            fd->refcount = 1;
+            *out_fd = fd;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+/* ==========================================================================
  * Procfs (`/proc`) & Sysfs (`/sys`) Generators
  * ========================================================================== */
 
@@ -867,6 +1103,10 @@ void vfs_init(void) {
     devfs_register_device("tty",     S_IFCHR | 0666, (5ULL << 8) | 0, &g_dev_tty_ops, NULL);
     devfs_register_device("tty0",    S_IFCHR | 0620, (4ULL << 8) | 0, &g_dev_tty_ops, NULL);
     devfs_register_device("tty1",    S_IFCHR | 0620, (4ULL << 8) | 1, &g_dev_tty_ops, NULL);
+    devfs_register_device("tty2",    S_IFCHR | 0620, (4ULL << 8) | 2, &g_dev_tty_ops, NULL);
+    devfs_register_device("tty3",    S_IFCHR | 0620, (4ULL << 8) | 3, &g_dev_tty_ops, NULL);
+    devfs_register_device("tty4",    S_IFCHR | 0620, (4ULL << 8) | 4, &g_dev_tty_ops, NULL);
+    devfs_register_device("ptmx",    S_IFCHR | 0666, (5ULL << 8) | 2, &g_dev_tty_ops, NULL);
     devfs_register_device("ttyS0",   S_IFCHR | 0660, (4ULL << 8) | 64, &g_dev_tty_ops, NULL);
 
     procfs_init();
@@ -927,6 +1167,10 @@ int vfs_open_at(process_t *proc, int dirfd, const char *path,
         }
         vfs_node_build_path(dfd->vnode, dirfd_path, sizeof(dirfd_path));
         base_cwd = dirfd_path;
+    }
+
+    if (strcmp(path, "/dev/ptmx") == 0 || strcmp(path, "/dev/pts/ptmx") == 0) {
+        return ptmx_allocate_master(out_fd, flags);
     }
 
     vfs_node_t *node = NULL;

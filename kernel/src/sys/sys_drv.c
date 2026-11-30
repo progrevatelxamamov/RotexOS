@@ -565,6 +565,11 @@ int64_t rotex_driver_syscall(uint64_t nr, uint64_t a1, uint64_t a2,
                 if (strncpy_from_user(aname, (const char *)a2, sizeof(aname)) < 0) return -EFAULT;
                 return audio_register_ring3_pcm(aname, (struct audio_pcm_ring *)a3);
             }
+            if (a1 == SUBSYS_USB_IPC) {
+                static virt_addr_t g_usb_broker_va = 0;
+                if (a2 != 0) g_usb_broker_va = (virt_addr_t)a2;
+                return (int64_t)g_usb_broker_va;
+            }
             return -EINVAL;
         }
 

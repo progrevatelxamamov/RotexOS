@@ -24,6 +24,53 @@ struct limine_framebuffer;
 #define SUBSYS_AUDIO        5
 #define SUBSYS_INPUT        6
 #define SUBSYS_CHAR         7
+#define SUBSYS_USB_IPC      8
+
+/* Shared Ring-3 Cauldron USB Device Broker (allows modular USB `.sys` drivers
+ * such as `wn821n_wifi.sys` to perform Control & Bulk transfers via `xhci.sys`!) */
+#define USB_IPC_SLOTS       8
+#define USB_IPC_OP_CONTROL  1
+#define USB_IPC_OP_BULK_IN  2
+#define USB_IPC_OP_BULK_OUT 3
+
+struct usb_cauldron_dev_entry {
+    uint8_t  present;
+    uint8_t  claimed;
+    uint8_t  speed;
+    uint8_t  dev_class;
+    uint8_t  dev_subclass;
+    uint8_t  dev_protocol;
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint16_t bcd_device;
+    uint8_t  num_endpoints;
+    uint8_t  ep_addr[12];  /* Raw USB bEndpointAddress (e.g. 0x81 IN, 0x02 OUT) */
+    uint8_t  ep_type[12];  /* 0=CTRL, 1=ISOC, 2=BULK, 3=INTR */
+    uint16_t ep_mps[12];
+};
+
+struct usb_cauldron_urb {
+    volatile uint32_t status;      /* 0=idle, 1=pending, 2=done, 3=err */
+    uint32_t          slot_idx;
+    uint32_t          op;          /* USB_IPC_OP_* */
+    uint8_t           ep_addr;
+    uint8_t           bmRequestType;
+    uint8_t           bRequest;
+    uint8_t           reserved;
+    uint16_t          wValue;
+    uint16_t          wIndex;
+    uint32_t          length;
+    int32_t           actual_or_rc;
+    uint32_t          timeout_us;
+    uint64_t          data_va;     /* Shared Ring-3 Pot buffer VA */
+};
+
+struct usb_cauldron_broker {
+    uint32_t                      magic; /* 0x55534242 'USBB' */
+    volatile uint32_t             dev_count;
+    struct usb_cauldron_dev_entry devs[USB_IPC_SLOTS];
+    struct usb_cauldron_urb       urb;
+};
 
 /* ==========================================================================
  * 1. STORAGE SUBSYSTEM (Block layer, GPT/MBR Partition Parser, Ring-3 queues)
@@ -175,5 +222,28 @@ int  audio_register_ring3_pcm(const char *driver_name, struct audio_pcm_ring *ri
 void subsystems_init_all(struct limine_framebuffer *boot_fb);
 int  usb_format_proc_devices(char *buf, size_t max_len);
 int  net_format_proc_dev(char *buf, size_t max_len);
+int  storage_format_proc_partitions(char *buf, size_t max_len);
+int  storage_mount_block_by_name(const char *dev_path, const char *target_dir);
+
+/* lwIP Kernel Socket Helpers for AF_INET (TCP, UDP, DNS, ICMP) */
+int     net_lwip_dns_resolve(const char *hostname, uint32_t *out_ipv4_be);
+void   *net_lwip_tcp_new_conn(void);
+int     net_lwip_tcp_connect(void *handle, uint32_t ipv4_be, uint16_t port_host);
+int     net_lwip_tcp_bind_listen(void *handle, uint16_t port_host);
+void   *net_lwip_tcp_accept(void *handle, bool nonblock);
+ssize_t net_lwip_tcp_send(void *handle, const void *buf, size_t len);
+ssize_t net_lwip_tcp_recv(void *handle, void *buf, size_t len, bool nonblock);
+short   net_lwip_tcp_poll(void *handle, short events);
+void    net_lwip_tcp_close(void *handle);
+
+void   *net_lwip_udp_new_sock(void);
+int     net_lwip_udp_bind(void *handle, uint16_t port_host);
+ssize_t net_lwip_udp_sendto(void *handle, const void *buf, size_t len, uint32_t ipv4_be, uint16_t port_host);
+ssize_t net_lwip_udp_recvfrom(void *handle, void *buf, size_t len, uint32_t *src_ip_be, uint16_t *src_port_host, bool nonblock);
+short   net_lwip_udp_poll(void *handle, short events);
+void    net_lwip_udp_close(void *handle);
+
+int     net_lwip_icmp_ping(uint32_t ipv4_be, uint16_t seq, uint32_t timeout_ms, uint32_t *out_rtt_us);
+uint32_t net_get_primary_ipv4_be(void);
 
 #endif /* ROTEX_SUBSYS_ALL_H */

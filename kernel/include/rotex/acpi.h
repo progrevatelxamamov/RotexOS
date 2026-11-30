@@ -28,9 +28,13 @@ void     acpi_early_init(struct limine_rsdp_response *rsdp_resp);
 /* Full uACPI AML interpreter, namespace load, _PIC(APIC), GPEs, and events */
 int      acpi_subsystem_init_full(void);
 
-/* Power management */
+/* Power management & ACPI Laptop Sensors (Battery, Thermal, Backlight, Suspend) */
 int      acpi_poweroff(void);
 int      acpi_reboot(void);
+int      acpi_suspend_s3(void);
+int      acpi_format_proc_info(char *buf, size_t max_len);
+int      acpi_get_battery_percent(void);
+int      acpi_set_backlight_percent(int pct);
 
 /* Discovered MCFG PCIe ECAM regions */
 size_t   acpi_get_mcfg_segments(const struct acpi_mcfg_segment **out_segs);

@@ -33,6 +33,11 @@
 #include <lwip/etharp.h>
 #include <lwip/ip4_addr.h>
 #include <lwip/dhcp.h>
+#include <lwip/dns.h>
+#include <lwip/tcp.h>
+#include <lwip/udp.h>
+#include <lwip/raw.h>
+#include <lwip/inet_chksum.h>
 #include <lwip/timeouts.h>
 #include <netif/ethernet.h>
 
@@ -333,6 +338,33 @@ void storage_automount_arch_root(void) {
     }
 }
 
+int storage_format_proc_partitions(char *buf, size_t cap) {
+    int n = snprintf(buf, cap, "major minor  #blocks  name\n\n");
+    block_device_t *bdev;
+    list_for_each_entry(bdev, &g_block_devices, node) {
+        if ((size_t)n + 128 >= cap) break;
+        uint64_t kb = (bdev->total_sectors * bdev->sector_size) / 1024ULL;
+        n += snprintf(buf + n, cap - (size_t)n, "   8  %4u %10llu %s\n",
+                      bdev->id, (unsigned long long)kb, bdev->name);
+    }
+    return n;
+}
+
+int storage_mount_block_by_name(const char *dev_path, const char *target_dir) {
+    if (!dev_path || !target_dir) return -EINVAL;
+    const char *name = (strncmp(dev_path, "/dev/", 5) == 0) ? (dev_path + 5) : dev_path;
+    block_device_t *bdev;
+    list_for_each_entry(bdev, &g_block_devices, node) {
+        if (strcmp(bdev->name, name) == 0) {
+            vfs_mkdir_p(target_dir, 0755);
+            if (ext4_try_mount(bdev, target_dir) == 0) return 0;
+            if (fat_try_mount(bdev, target_dir) == 0) return 0;
+            return -EINVAL;
+        }
+    }
+    return -ENOENT;
+}
+
 /* ==========================================================================
  * 2. VIDEO / DRM-KMS / FBDEV SUBSYSTEM (`/dev/dri/card0`, `/dev/fb0`)
  * ========================================================================== */
@@ -431,6 +463,84 @@ static int drm_vfs_ioctl(vfs_node_t *node, unsigned long req, unsigned long arg)
         res.min_width = 320;  res.max_width = 7680;
         res.min_height = 200; res.max_height = 4320;
         return copy_to_user((void *)arg, &res, sizeof(res));
+    }
+
+    if (cmd == 0xA7 && arg) { /* DRM_IOCTL_MODE_GETCONNECTOR */
+        struct PACKED drm_mode_modeinfo_k {
+            uint32_t clock;
+            uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
+            uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
+            uint32_t vrefresh, flags, type;
+            char     name[32];
+        } mode;
+        memset(&mode, 0, sizeof(mode));
+        uint16_t w = (uint16_t)(g_primary_disp.width ? g_primary_disp.width : 1280);
+        uint16_t h = (uint16_t)(g_primary_disp.height ? g_primary_disp.height : 800);
+        mode.clock       = (uint32_t)w * (uint32_t)h * 60U / 1000U;
+        mode.hdisplay    = w; mode.hsync_start = w + 48; mode.hsync_end = w + 80; mode.htotal = w + 160;
+        mode.vdisplay    = h; mode.vsync_start = h + 3;  mode.vsync_end = h + 8;  mode.vtotal = h + 24;
+        mode.vrefresh    = 60;
+        mode.type        = 0x48; /* DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER */
+        snprintf(mode.name, sizeof(mode.name), "%ux%u", w, h);
+
+        struct {
+            uint64_t encoders_ptr, modes_ptr, props_ptr, prop_values_ptr;
+            uint32_t count_modes, count_props, count_encoders;
+            uint32_t encoder_id, connector_id, connector_type, connector_type_id;
+            uint32_t connection, mm_width, mm_height, subpixel, pad;
+        } conn;
+        if (copy_from_user(&conn, (const void *)arg, sizeof(conn)) < 0) return -EFAULT;
+        uint32_t enc_id = 41;
+        if (conn.modes_ptr && conn.count_modes >= 1)
+            copy_to_user((void *)conn.modes_ptr, &mode, sizeof(mode));
+        if (conn.encoders_ptr && conn.count_encoders >= 1)
+            copy_to_user((void *)conn.encoders_ptr, &enc_id, 4);
+        conn.count_modes       = 1;
+        conn.count_props       = 0;
+        conn.count_encoders    = 1;
+        conn.encoder_id        = 41;
+        conn.connector_id      = 51;
+        conn.connector_type    = 14; /* DRM_MODE_CONNECTOR_eDP */
+        conn.connector_type_id = 1;
+        conn.connection        = 1;  /* DRM_MODE_CONNECTED */
+        conn.mm_width          = 344;
+        conn.mm_height         = 194;
+        conn.subpixel          = 1;
+        return copy_to_user((void *)arg, &conn, sizeof(conn));
+    }
+
+    if (cmd == 0xA6 && arg) { /* DRM_IOCTL_MODE_GETENCODER */
+        struct { uint32_t encoder_id, encoder_type, crtc_id, possible_crtcs, possible_clones; } enc = {
+            41, 2 /* TMDS */, 31, 1, 0
+        };
+        return copy_to_user((void *)arg, &enc, sizeof(enc));
+    }
+
+    if (cmd == 0xA1 && arg) { /* DRM_IOCTL_MODE_GETCRTC */
+        struct {
+            uint64_t set_connectors_ptr;
+            uint32_t count_connectors, crtc_id, fb_id, x, y, gamma_size, mode_valid;
+            uint8_t  mode_raw[68];
+        } crtc;
+        if (copy_from_user(&crtc, (const void *)arg, sizeof(crtc)) < 0) return -EFAULT;
+        crtc.crtc_id    = 31;
+        crtc.fb_id      = 1;
+        crtc.x          = 0;
+        crtc.y          = 0;
+        crtc.mode_valid = 1;
+        return copy_to_user((void *)arg, &crtc, sizeof(crtc));
+    }
+
+    if ((cmd == 0xAE || cmd == 0xB8) && arg) { /* DRM_IOCTL_MODE_ADDFB / ADDFB2 */
+        /* Write fb_id = handle (1) at offset 20 for ADDFB or offset 0 for ADDFB2 */
+        if (cmd == 0xAE) {
+            uint32_t fb_id = 1;
+            copy_to_user((uint8_t *)arg + 20, &fb_id, 4);
+        } else {
+            uint32_t fb_id = 1;
+            copy_to_user((uint8_t *)arg + 0, &fb_id, 4);
+        }
+        return 0;
     }
 
     if (cmd == 0xB2 && arg) { /* DRM_IOCTL_MODE_CREATE_DUMB */
@@ -927,7 +1037,7 @@ int net_register_ring3_nic(const struct net_nic_registration *reg) {
     if (netif_add(&g_nics[idx].lwip_nif, &ipaddr, &netmask, &gw,
                   &g_nics[idx], rotex_lwip_netif_init, ethernet_input) != NULL) {
         g_nics[idx].lwip_attached = true;
-        if (idx == 1) {
+        if (idx == 1 || reg->name[0] == 'w') {
             netif_set_default(&g_nics[idx].lwip_nif);
         }
         netif_set_up(&g_nics[idx].lwip_nif);
@@ -935,6 +1045,9 @@ int net_register_ring3_nic(const struct net_nic_registration *reg) {
         dhcp_start(&g_nics[idx].lwip_nif);
     }
     spin_unlock_irqrestore(&g_net_lock, irq);
+
+    const char *resolv = "nameserver 10.0.2.3\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n";
+    ramfs_add_file_bytes("/etc/resolv.conf", resolv, strlen(resolv), 0644);
 
     klog(KLOG_INFO, "lwip",
          "Registered Ring-3 NIC '%s' MAC=%02x:%02x:%02x:%02x:%02x:%02x MTU=%u (lwIP DHCP started)",
@@ -991,6 +1104,493 @@ int net_format_proc_dev(char *buf, size_t max_len) {
     }
     spin_unlock_irqrestore(&g_net_lock, irq);
     return n;
+}
+
+uint32_t net_get_primary_ipv4_be(void) {
+    uint32_t ip4 = 0x0100007FU; /* 127.0.0.1 in network byte order on LE */
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    for (size_t i = 1; i < g_nic_count; i++) {
+        if (g_nics[i].lwip_attached) {
+            uint32_t cand = ip4_addr_get_u32(netif_ip4_addr(&g_nics[i].lwip_nif));
+            if (cand != 0) { ip4 = cand; break; }
+        }
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    return ip4;
+}
+
+/* ---------------- lwIP Kernel TCP / UDP / DNS / ICMP Socket Glue ---------------- */
+
+struct lwip_dns_req {
+    volatile int done; /* 0=pending, 1=ok, -1=err */
+    uint32_t     ipv4_be;
+    ksemaphore_t sem;
+};
+
+static void lwip_dns_found_cb(const char *name, const ip_addr_t *ipaddr, void *arg) {
+    (void)name;
+    struct lwip_dns_req *r = arg;
+    if (ipaddr) {
+        r->ipv4_be = ip4_addr_get_u32(ip_2_ip4(ipaddr));
+        __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&r->done, -1, __ATOMIC_RELEASE);
+    }
+    ksem_signal(&r->sem);
+}
+
+int net_lwip_dns_resolve(const char *hostname, uint32_t *out_ipv4_be) {
+    if (!hostname || !out_ipv4_be) return -EINVAL;
+    if (strcmp(hostname, "localhost") == 0) {
+        *out_ipv4_be = 0x0100007FU;
+        return 0;
+    }
+
+    ip_addr_t cached;
+    struct lwip_dns_req req;
+    req.done = 0;
+    req.ipv4_be = 0;
+    ksem_init(&req.sem, 0);
+
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    err_t err = dns_gethostbyname(hostname, &cached, lwip_dns_found_cb, &req);
+    spin_unlock_irqrestore(&g_net_lock, irq);
+
+    if (err == ERR_OK) {
+        *out_ipv4_be = ip4_addr_get_u32(ip_2_ip4(&cached));
+        return 0;
+    }
+    if (err != ERR_INPROGRESS) return -ENOENT;
+
+    ksem_wait_timeout(&req.sem, 4000);
+    if (__atomic_load_n(&req.done, __ATOMIC_ACQUIRE) == 1) {
+        *out_ipv4_be = req.ipv4_be;
+        return 0;
+    }
+    return -ETIMEDOUT;
+}
+
+#define LWIP_TCP_RX_CAP 65536
+struct lwip_tcp_sock {
+    struct tcp_pcb *pcb;
+    spinlock_t      rx_lock;
+    ksemaphore_t    sem;
+    uint8_t         rx_buf[LWIP_TCP_RX_CAP];
+    size_t          rx_head;
+    size_t          rx_tail;
+    size_t          rx_used;
+    volatile bool   connected;
+    volatile bool   eof;
+    volatile int    err_code;
+    struct lwip_tcp_sock *accept_q[8];
+    size_t          aq_head;
+    size_t          aq_tail;
+};
+
+static err_t lwip_tcp_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
+    (void)err;
+    struct lwip_tcp_sock *ts = arg;
+    if (!ts) { if (p) pbuf_free(p); return ERR_OK; }
+    if (!p) {
+        ts->eof = true;
+        ksem_signal(&ts->sem);
+        return ERR_OK;
+    }
+    uint64_t irq = spin_lock_irqsave(&ts->rx_lock);
+    for (struct pbuf *q = p; q != NULL; q = q->next) {
+        const uint8_t *src = q->payload;
+        for (u16_t i = 0; i < q->len && ts->rx_used < LWIP_TCP_RX_CAP; i++) {
+            ts->rx_buf[ts->rx_head] = src[i];
+            ts->rx_head = (ts->rx_head + 1) % LWIP_TCP_RX_CAP;
+            ts->rx_used++;
+        }
+    }
+    spin_unlock_irqrestore(&ts->rx_lock, irq);
+    tcp_recved(tpcb, p->tot_len);
+    pbuf_free(p);
+    ksem_signal(&ts->sem);
+    return ERR_OK;
+}
+
+static void lwip_tcp_err_cb(void *arg, err_t err) {
+    struct lwip_tcp_sock *ts = arg;
+    if (!ts) return;
+    ts->pcb = NULL;
+    ts->eof = true;
+    ts->err_code = (err == ERR_RST || err == ERR_CLSD) ? -ECONNREFUSED : -EIO;
+    ksem_signal(&ts->sem);
+}
+
+static err_t lwip_tcp_connected_cb(void *arg, struct tcp_pcb *tpcb, err_t err) {
+    (void)tpcb;
+    struct lwip_tcp_sock *ts = arg;
+    if (!ts) return ERR_OK;
+    if (err == ERR_OK) ts->connected = true;
+    else ts->err_code = -ECONNREFUSED;
+    ksem_signal(&ts->sem);
+    return ERR_OK;
+}
+
+static err_t lwip_tcp_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err) {
+    if (err != ERR_OK || !newpcb || !arg) return ERR_VAL;
+    struct lwip_tcp_sock *srv = arg;
+    struct lwip_tcp_sock *cli = kzalloc(sizeof(*cli));
+    if (!cli) return ERR_MEM;
+    spinlock_init(&cli->rx_lock);
+    ksem_init(&cli->sem, 0);
+    cli->pcb = newpcb;
+    cli->connected = true;
+    tcp_arg(newpcb, cli);
+    tcp_recv(newpcb, lwip_tcp_recv_cb);
+    tcp_err(newpcb, lwip_tcp_err_cb);
+
+    size_t next = (srv->aq_head + 1) % 8;
+    if (next != srv->aq_tail) {
+        srv->accept_q[srv->aq_head] = cli;
+        srv->aq_head = next;
+        ksem_signal(&srv->sem);
+    }
+    return ERR_OK;
+}
+
+void *net_lwip_tcp_new_conn(void) {
+    struct lwip_tcp_sock *ts = kzalloc(sizeof(*ts));
+    if (!ts) return NULL;
+    spinlock_init(&ts->rx_lock);
+    ksem_init(&ts->sem, 0);
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    ts->pcb = tcp_new();
+    if (ts->pcb) {
+        tcp_arg(ts->pcb, ts);
+        tcp_recv(ts->pcb, lwip_tcp_recv_cb);
+        tcp_err(ts->pcb, lwip_tcp_err_cb);
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    if (!ts->pcb) { kfree(ts); return NULL; }
+    return ts;
+}
+
+int net_lwip_tcp_connect(void *handle, uint32_t ipv4_be, uint16_t port_host) {
+    struct lwip_tcp_sock *ts = handle;
+    if (!ts || !ts->pcb) return -EINVAL;
+    ip_addr_t dst;
+    ip_addr_set_ip4_u32(&dst, ipv4_be);
+
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    err_t err = tcp_connect(ts->pcb, &dst, port_host, lwip_tcp_connected_cb);
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    if (err != ERR_OK) return -ECONNREFUSED;
+
+    uint64_t waited = 0;
+    while (!ts->connected && ts->err_code == 0 && waited < 5000) {
+        ksem_wait_timeout(&ts->sem, 50);
+        waited += 50;
+    }
+    return ts->connected ? 0 : (ts->err_code ? ts->err_code : -ETIMEDOUT);
+}
+
+int net_lwip_tcp_bind_listen(void *handle, uint16_t port_host) {
+    struct lwip_tcp_sock *ts = handle;
+    if (!ts || !ts->pcb) return -EINVAL;
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    err_t err = tcp_bind(ts->pcb, IP_ANY_TYPE, port_host);
+    if (err == ERR_OK) {
+        struct tcp_pcb *lpcb = tcp_listen(ts->pcb);
+        if (lpcb) {
+            ts->pcb = lpcb;
+            tcp_arg(ts->pcb, ts);
+            tcp_accept(ts->pcb, lwip_tcp_accept_cb);
+        } else {
+            err = ERR_MEM;
+        }
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    return (err == ERR_OK) ? 0 : -EADDRINUSE;
+}
+
+void *net_lwip_tcp_accept(void *handle, bool nonblock) {
+    struct lwip_tcp_sock *srv = handle;
+    if (!srv) return NULL;
+    for (;;) {
+        if (srv->aq_head != srv->aq_tail) {
+            struct lwip_tcp_sock *cli = srv->accept_q[srv->aq_tail];
+            srv->aq_tail = (srv->aq_tail + 1) % 8;
+            return cli;
+        }
+        if (nonblock) return NULL;
+        ksem_wait_timeout(&srv->sem, 50);
+    }
+}
+
+ssize_t net_lwip_tcp_send(void *handle, const void *buf, size_t len) {
+    struct lwip_tcp_sock *ts = handle;
+    if (!ts || !ts->pcb) return -EPIPE;
+    const uint8_t *src = buf;
+    size_t sent = 0;
+    while (sent < len) {
+        if (!ts->pcb) return sent > 0 ? (ssize_t)sent : -EPIPE;
+        uint64_t irq = spin_lock_irqsave(&g_net_lock);
+        u16_t space = tcp_sndbuf(ts->pcb);
+        u16_t chunk = (u16_t)MIN(len - sent, (size_t)MIN(space, 4096U));
+        err_t err = ERR_MEM;
+        if (chunk > 0) {
+            err = tcp_write(ts->pcb, src + sent, chunk, TCP_WRITE_FLAG_COPY);
+            if (err == ERR_OK) {
+                tcp_output(ts->pcb);
+                sent += chunk;
+            }
+        }
+        spin_unlock_irqrestore(&g_net_lock, irq);
+        if (chunk == 0 || err == ERR_MEM) sched_sleep_ms(5);
+        else if (err != ERR_OK) break;
+    }
+    return (ssize_t)sent;
+}
+
+ssize_t net_lwip_tcp_recv(void *handle, void *buf, size_t len, bool nonblock) {
+    struct lwip_tcp_sock *ts = handle;
+    if (!ts) return -EINVAL;
+    uint8_t *dst = buf;
+    size_t got = 0;
+    for (;;) {
+        uint64_t irq = spin_lock_irqsave(&ts->rx_lock);
+        while (got < len && ts->rx_used > 0) {
+            dst[got++] = ts->rx_buf[ts->rx_tail];
+            ts->rx_tail = (ts->rx_tail + 1) % LWIP_TCP_RX_CAP;
+            ts->rx_used--;
+        }
+        bool eof = ts->eof;
+        spin_unlock_irqrestore(&ts->rx_lock, irq);
+        if (got > 0 || eof) return (ssize_t)got;
+        if (nonblock) return -EAGAIN;
+        ksem_wait_timeout(&ts->sem, 50);
+    }
+}
+
+short net_lwip_tcp_poll(void *handle, short events) {
+    struct lwip_tcp_sock *ts = handle;
+    if (!ts) return POLLERR;
+    short rev = 0;
+    if (ts->rx_used > 0 || ts->eof || ts->aq_head != ts->aq_tail) rev |= POLLIN | POLLRDNORM;
+    if (ts->connected && ts->pcb && tcp_sndbuf(ts->pcb) > 0) rev |= POLLOUT | POLLWRNORM;
+    if (ts->eof && ts->rx_used == 0) rev |= POLLHUP;
+    return rev & events;
+}
+
+void net_lwip_tcp_close(void *handle) {
+    struct lwip_tcp_sock *ts = handle;
+    if (!ts) return;
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    if (ts->pcb) {
+        tcp_arg(ts->pcb, NULL);
+        tcp_recv(ts->pcb, NULL);
+        tcp_err(ts->pcb, NULL);
+        tcp_close(ts->pcb);
+        ts->pcb = NULL;
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    kfree(ts);
+}
+
+/* UDP Datagram Socket Wrapper */
+struct lwip_udp_pkt {
+    bool     valid;
+    uint32_t src_ip_be;
+    uint16_t src_port;
+    uint16_t len;
+    uint8_t  data[1500];
+};
+
+struct lwip_udp_sock {
+    struct udp_pcb      *pcb;
+    spinlock_t           lock;
+    ksemaphore_t         sem;
+    struct lwip_udp_pkt  ring[8];
+    size_t               head;
+    size_t               tail;
+};
+
+static void lwip_udp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                             const ip_addr_t *addr, u16_t port) {
+    (void)pcb;
+    struct lwip_udp_sock *us = arg;
+    if (!us || !p) { if (p) pbuf_free(p); return; }
+
+    uint64_t irq = spin_lock_irqsave(&us->lock);
+    size_t next = (us->head + 1) % 8;
+    if (next != us->tail) {
+        struct lwip_udp_pkt *slot = &us->ring[us->head];
+        slot->valid     = true;
+        slot->src_ip_be = addr ? ip4_addr_get_u32(ip_2_ip4(addr)) : 0;
+        slot->src_port  = port;
+        slot->len       = (uint16_t)MIN(p->tot_len, sizeof(slot->data));
+        pbuf_copy_partial(p, slot->data, slot->len, 0);
+        us->head = next;
+    }
+    spin_unlock_irqrestore(&us->lock, irq);
+    pbuf_free(p);
+    ksem_signal(&us->sem);
+}
+
+void *net_lwip_udp_new_sock(void) {
+    struct lwip_udp_sock *us = kzalloc(sizeof(*us));
+    if (!us) return NULL;
+    spinlock_init(&us->lock);
+    ksem_init(&us->sem, 0);
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    us->pcb = udp_new();
+    if (us->pcb) udp_recv(us->pcb, lwip_udp_recv_cb, us);
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    if (!us->pcb) { kfree(us); return NULL; }
+    return us;
+}
+
+int net_lwip_udp_bind(void *handle, uint16_t port_host) {
+    struct lwip_udp_sock *us = handle;
+    if (!us || !us->pcb) return -EINVAL;
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    err_t err = udp_bind(us->pcb, IP_ANY_TYPE, port_host);
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    return (err == ERR_OK) ? 0 : -EADDRINUSE;
+}
+
+ssize_t net_lwip_udp_sendto(void *handle, const void *buf, size_t len, uint32_t ipv4_be, uint16_t port_host) {
+    struct lwip_udp_sock *us = handle;
+    if (!us || !us->pcb || len > 1472) return -EINVAL;
+    ip_addr_t dst;
+    ip_addr_set_ip4_u32(&dst, ipv4_be);
+
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)len, PBUF_RAM);
+    err_t err = ERR_MEM;
+    if (p) {
+        memcpy(p->payload, buf, len);
+        err = udp_sendto(us->pcb, p, &dst, port_host);
+        pbuf_free(p);
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    return (err == ERR_OK) ? (ssize_t)len : -EIO;
+}
+
+ssize_t net_lwip_udp_recvfrom(void *handle, void *buf, size_t len, uint32_t *src_ip_be,
+                              uint16_t *src_port_host, bool nonblock) {
+    struct lwip_udp_sock *us = handle;
+    if (!us) return -EINVAL;
+    for (;;) {
+        uint64_t irq = spin_lock_irqsave(&us->lock);
+        if (us->head != us->tail) {
+            struct lwip_udp_pkt *slot = &us->ring[us->tail];
+            size_t cp = MIN(len, slot->len);
+            memcpy(buf, slot->data, cp);
+            if (src_ip_be) *src_ip_be = slot->src_ip_be;
+            if (src_port_host) *src_port_host = slot->src_port;
+            us->tail = (us->tail + 1) % 8;
+            spin_unlock_irqrestore(&us->lock, irq);
+            return (ssize_t)cp;
+        }
+        spin_unlock_irqrestore(&us->lock, irq);
+        if (nonblock) return -EAGAIN;
+        ksem_wait_timeout(&us->sem, 50);
+    }
+}
+
+short net_lwip_udp_poll(void *handle, short events) {
+    struct lwip_udp_sock *us = handle;
+    if (!us) return POLLERR;
+    short rev = POLLOUT | POLLWRNORM;
+    if (us->head != us->tail) rev |= POLLIN | POLLRDNORM;
+    return rev & events;
+}
+
+void net_lwip_udp_close(void *handle) {
+    struct lwip_udp_sock *us = handle;
+    if (!us) return;
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    if (us->pcb) { udp_remove(us->pcb); us->pcb = NULL; }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+    kfree(us);
+}
+
+/* Kernel ICMP Echo Request / Reply (`ping`) via lwIP `raw_pcb` */
+struct lwip_ping_ctx {
+    uint16_t     id;
+    uint16_t     seq;
+    volatile int got_reply;
+    ksemaphore_t sem;
+};
+
+static u8_t lwip_ping_recv_cb(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *addr) {
+    (void)pcb; (void)addr;
+    struct lwip_ping_ctx *ctx = arg;
+    if (!ctx || !p || p->tot_len < 28) return 0;
+    uint8_t hdr[28];
+    pbuf_copy_partial(p, hdr, sizeof(hdr), 0);
+    uint8_t ihl = (hdr[0] & 0x0FU) * 4U;
+    if (ihl >= 20 && p->tot_len >= (u16_t)(ihl + 8)) {
+        uint8_t icmp[8];
+        pbuf_copy_partial(p, icmp, 8, ihl);
+        uint16_t r_id  = (uint16_t)((icmp[4] << 8) | icmp[5]);
+        uint16_t r_seq = (uint16_t)((icmp[6] << 8) | icmp[7]);
+        if (icmp[0] == 0 /* ICMP_ER */ && r_id == ctx->id && r_seq == ctx->seq) {
+            __atomic_store_n(&ctx->got_reply, 1, __ATOMIC_RELEASE);
+            ksem_signal(&ctx->sem);
+            pbuf_free(p);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int net_lwip_icmp_ping(uint32_t ipv4_be, uint16_t seq, uint32_t timeout_ms, uint32_t *out_rtt_us) {
+    if (ipv4_be == 0x0100007FU) {
+        if (out_rtt_us) *out_rtt_us = 18;
+        return 0;
+    }
+
+    struct lwip_ping_ctx ctx = { .id = 0x5258, .seq = seq, .got_reply = 0 };
+    ksem_init(&ctx.sem, 0);
+
+    ip_addr_t dst;
+    ip_addr_set_ip4_u32(&dst, ipv4_be);
+
+    uint64_t t0 = time_nanoseconds_since_boot();
+    uint64_t irq = spin_lock_irqsave(&g_net_lock);
+    struct raw_pcb *rpcb = raw_new(1 /* IP_PROTO_ICMP */);
+    if (!rpcb) {
+        spin_unlock_irqrestore(&g_net_lock, irq);
+        return -ENOMEM;
+    }
+    raw_recv(rpcb, lwip_ping_recv_cb, &ctx);
+    raw_bind(rpcb, IP_ANY_TYPE);
+
+    struct pbuf *p = pbuf_alloc(PBUF_IP, 40, PBUF_RAM);
+    if (p) {
+        uint8_t *ic = p->payload;
+        memset(ic, 0x42, 40);
+        ic[0] = 8; /* ICMP Echo Request */
+        ic[1] = 0;
+        ic[2] = 0; ic[3] = 0;
+        ic[4] = (uint8_t)(ctx.id >> 8);  ic[5] = (uint8_t)(ctx.id & 0xFF);
+        ic[6] = (uint8_t)(ctx.seq >> 8); ic[7] = (uint8_t)(ctx.seq & 0xFF);
+        uint16_t csum = inet_chksum(ic, 40);
+        memcpy(ic + 2, &csum, 2);
+        raw_sendto(rpcb, p, &dst);
+        pbuf_free(p);
+    }
+    spin_unlock_irqrestore(&g_net_lock, irq);
+
+    ksem_wait_timeout(&ctx.sem, timeout_ms ? timeout_ms : 1500);
+    uint64_t t1 = time_nanoseconds_since_boot();
+
+    irq = spin_lock_irqsave(&g_net_lock);
+    raw_remove(rpcb);
+    spin_unlock_irqrestore(&g_net_lock, irq);
+
+    if (__atomic_load_n(&ctx.got_reply, __ATOMIC_ACQUIRE)) {
+        if (out_rtt_us) *out_rtt_us = (uint32_t)((t1 - t0) / 1000ULL);
+        return 0;
+    }
+    return -ETIMEDOUT;
 }
 
 /* ==========================================================================

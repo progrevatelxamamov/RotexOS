@@ -21,6 +21,7 @@
 #include <mm/pmm.h>
 #include <mm/heap.h>
 #include <sched/sched.h>
+#include <subsys/subsys.h>
 #include <arch/x86_64/apic.h>
 #include <rotex/string.h>
 #include <rotex/klog.h>
@@ -641,10 +642,17 @@ int epoll_wait_impl(process_t *proc, int epfd, void *user_evs, int maxevents, in
 struct ksocket {
     int               domain;
     int               type;
+    int               protocol;
     char              bound_path[108];
     bool              listening;
     bool              connected;
     struct ksocket   *peer;
+
+    /* AF_INET (TCP/UDP/ICMP) lwIP handle & remote endpoint */
+    void             *lwip_handle;
+    uint32_t          inet_dst_ip_be;
+    uint16_t          inet_dst_port;
+    uint16_t          inet_icmp_id;
 
     /* Pending accept queue for listening `wayland-0` / `dbus` servers */
     struct ksocket   *accept_queue[16];
@@ -675,6 +683,15 @@ static ssize_t sock_vop_read(vfs_node_t *node, void *buf, size_t len, uint64_t o
     struct ksocket *sk = node->fs_private;
     if (!sk) return -ENOTSOCK;
     if (sk->domain == AF_NETLINK) return 0;
+    if (sk->domain == AF_INET) {
+        bool nb = (flags & O_NONBLOCK) != 0;
+        if (sk->type == 1 /* SOCK_STREAM */ && sk->lwip_handle) {
+            return net_lwip_tcp_recv(sk->lwip_handle, buf, len, nb);
+        }
+        if (sk->type == 2 /* SOCK_DGRAM */ && sk->lwip_handle) {
+            return net_lwip_udp_recvfrom(sk->lwip_handle, buf, len, NULL, NULL, nb);
+        }
+    }
 
     uint8_t *dst = buf;
     size_t got = 0;
@@ -700,7 +717,14 @@ static ssize_t sock_vop_write(vfs_node_t *node, const void *buf, size_t len, uin
     (void)off; (void)flags;
     struct ksocket *sk = node->fs_private;
     if (!sk) return -ENOTSOCK;
-    if (sk->domain == AF_NETLINK || sk->domain == AF_INET) {
+    if (sk->domain == AF_NETLINK) return (ssize_t)len;
+    if (sk->domain == AF_INET) {
+        if (sk->type == 1 /* SOCK_STREAM */ && sk->lwip_handle) {
+            return net_lwip_tcp_send(sk->lwip_handle, buf, len);
+        }
+        if (sk->type == 2 /* SOCK_DGRAM */ && sk->lwip_handle && sk->inet_dst_port) {
+            return net_lwip_udp_sendto(sk->lwip_handle, buf, len, sk->inet_dst_ip_be, sk->inet_dst_port);
+        }
         return (ssize_t)len;
     }
 
@@ -725,6 +749,10 @@ static ssize_t sock_vop_write(vfs_node_t *node, const void *buf, size_t len, uin
 static short sock_vop_poll(vfs_node_t *node, short events) {
     struct ksocket *sk = node->fs_private;
     if (!sk) return POLLNVAL;
+    if (sk->domain == AF_INET) {
+        if (sk->type == 1 && sk->lwip_handle) return net_lwip_tcp_poll(sk->lwip_handle, events);
+        if (sk->type == 2 && sk->lwip_handle) return net_lwip_udp_poll(sk->lwip_handle, events);
+    }
     short rev = POLLOUT | POLLWRNORM;
     if (sk->listening) {
         if (sk->aq_head != sk->aq_tail) rev |= POLLIN | POLLRDNORM;
@@ -734,10 +762,22 @@ static short sock_vop_poll(vfs_node_t *node, short events) {
     return rev & events;
 }
 
+static int sock_vop_close(vfs_node_t *node) {
+    struct ksocket *sk = node->fs_private;
+    if (!sk) return 0;
+    if (sk->domain == AF_INET && sk->lwip_handle) {
+        if (sk->type == 1) net_lwip_tcp_close(sk->lwip_handle);
+        else if (sk->type == 2) net_lwip_udp_close(sk->lwip_handle);
+        sk->lwip_handle = NULL;
+    }
+    return 0;
+}
+
 static const struct vfs_ops g_sock_ops = {
     .read  = sock_vop_read,
     .write = sock_vop_write,
     .poll  = sock_vop_poll,
+    .close = sock_vop_close,
 };
 
 static struct ksocket *alloc_ksocket(int domain, int type, uint32_t open_flags, file_desc_t **out_fd) {
@@ -766,8 +806,14 @@ static struct ksocket *alloc_ksocket(int domain, int type, uint32_t open_flags, 
     return sk;
 }
 
+struct sockaddr_in_k {
+    uint16_t sin_family;
+    uint16_t sin_port_be;
+    uint32_t sin_addr_be;
+    uint8_t  sin_zero[8];
+};
+
 int64_t sys_socket_impl(int domain, int type, int protocol) {
-    (void)protocol;
     if (domain != AF_UNIX && domain != AF_INET && domain != AF_NETLINK) {
         return -EAFNOSUPPORT;
     }
@@ -775,7 +821,17 @@ int64_t sys_socket_impl(int domain, int type, int protocol) {
     uint32_t fdflags = (type & SOCK_CLOEXEC) ? 1U : 0U;
 
     file_desc_t *fdesc = NULL;
-    if (!alloc_ksocket(domain, type, oflags, &fdesc)) return -ENOMEM;
+    struct ksocket *sk = alloc_ksocket(domain, type, oflags, &fdesc);
+    if (!sk) return -ENOMEM;
+    sk->protocol = protocol;
+
+    if (domain == AF_INET) {
+        if (sk->type == 1 /* SOCK_STREAM */) {
+            sk->lwip_handle = net_lwip_tcp_new_conn();
+        } else if (sk->type == 2 /* SOCK_DGRAM */ && protocol != 1 /* not ICMP */) {
+            sk->lwip_handle = net_lwip_udp_new_sock();
+        }
+    }
     return proc_alloc_fd(sched_current_process(), fdesc, 0, fdflags);
 }
 
@@ -885,6 +941,18 @@ int64_t sys_accept4_impl(int sockfd, void *addr, uint32_t *addrlen, int flags) {
     if (!fd || fd->type != FD_TYPE_SOCKET) return -ENOTSOCK;
     struct ksocket *srv = fd->priv;
     if (!srv->listening) return -EINVAL;
+
+    if (srv->domain == AF_INET && srv->type == 1 && srv->lwip_handle) {
+        void *cli_h = net_lwip_tcp_accept(srv->lwip_handle, (fd->flags & O_NONBLOCK) != 0);
+        if (!cli_h) return -EAGAIN;
+        file_desc_t *nfd = NULL;
+        struct ksocket *csk = alloc_ksocket(AF_INET, SOCK_STREAM | ((flags & SOCK_NONBLOCK) ? SOCK_NONBLOCK : 0),
+                                            (flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0, &nfd);
+        if (!csk) return -ENOMEM;
+        csk->lwip_handle = cli_h;
+        csk->connected = true;
+        return proc_alloc_fd(proc, nfd, 0, (flags & SOCK_CLOEXEC) ? 1U : 0U);
+    }
 
     for (;;) {
         if (srv->aq_head != srv->aq_tail) {
