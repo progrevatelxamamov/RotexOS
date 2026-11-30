@@ -1,6 +1,16 @@
 # RotexOS Ring-3 `.sys` Modular Hardware Driver Build System
 
 CC      ?= cc
+
+ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
+    override _ENSURE_DEPS := $(shell \
+        if [ ! -f ../kernel/.deps-obtained ] || \
+           [ ! -f ../kernel/libpayload-usb/drivers/usb/xhci.c ] || \
+           [ ! -f ../kernel/freestanding-c-hdrs/include/stdint.h ]; then \
+            ../kernel/get-deps >&2; \
+        fi)
+endif
+
 CFLAGS  := -O2 -pipe -Wall -Wextra -std=gnu11 -ffreestanding -fno-stack-protector \
            -fno-stack-check -fPIC -m64 -march=x86-64 -mno-red-zone -nostdlib -nostdinc \
            -isystem ../kernel/freestanding-c-hdrs/include -I include

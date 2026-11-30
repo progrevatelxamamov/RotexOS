@@ -25,7 +25,11 @@ USB_SIZE_MB="${USB_SIZE_MB:-64}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 echo "==> [1/4] Building RotexOS kernel, 19 Ring-3 .sys drivers, and PID 1 init..."
-if [[ ! -f kernel/.deps-obtained ]]; then
+if [[ ! -f kernel/.deps-obtained || \
+      ! -f kernel/lwext4/include/ext4.h || \
+      ! -f kernel/lwip/src/include/lwip/init.h || \
+      ! -f kernel/fatfs/include/ff.h || \
+      ! -f kernel/libpayload-usb/drivers/usb/xhci.c ]]; then
     ./kernel/get-deps
 fi
 make -j"$JOBS" build

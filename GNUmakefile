@@ -90,16 +90,26 @@ limine-binary/limine:
 		LDFLAGS="$(HOST_LDFLAGS)" \
 		LIBS="$(HOST_LIBS)"
 
-kernel/.deps-obtained:
+kernel/.deps-obtained: kernel/get-deps
 	./kernel/get-deps
 
-kernel: kernel/.deps-obtained
+.PHONY: ensure-deps
+ensure-deps:
+	@if [ ! -f kernel/.deps-obtained ] || \
+	    [ ! -f kernel/lwext4/include/ext4.h ] || \
+	    [ ! -f kernel/lwip/src/include/lwip/init.h ] || \
+	    [ ! -f kernel/fatfs/include/ff.h ] || \
+	    [ ! -f kernel/libpayload-usb/drivers/usb/xhci.c ]; then \
+	    ./kernel/get-deps; \
+	fi
+
+kernel: ensure-deps
 	$(MAKE) -C kernel
 
-drivers: kernel/.deps-obtained
+drivers: ensure-deps
 	$(MAKE) -C drivers
 
-user-init: kernel/.deps-obtained
+user-init: ensure-deps
 	$(MAKE) -C user/init
 
 $(IMAGE_NAME).iso: limine-binary/limine kernel drivers user-init
