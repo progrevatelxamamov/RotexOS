@@ -335,12 +335,28 @@ static inline int pci_register_driver(struct pci_driver *drv) {
     return bound;
 }
 
-/* Entry point macro for every `.sys` Ring-3 module */
+/* Entry point macro for every `.sys` Ring-3 module
+ * Note: ELF entry enters with `(rsp % 16) == 0`; `and $-16, %rsp` + `call` ensures
+ * standard SysV AMD64 `(rsp % 16) == 8` inside `fn_name` so GCC `-O2` SSE `movaps`
+ * stack spills never trigger `#GP`! */
 #define ROTEX_SYS_DRIVER_ENTRY(fn_name) \
-    void _start(void) __attribute__((noreturn, section(".text.entry"))); \
-    void _start(void) { \
-        int rc = fn_name(); \
+    int fn_name(void); \
+    void __rotex_sys_exit_stub(int rc) __attribute__((noreturn, used)); \
+    void __rotex_sys_exit_stub(int rc) { \
         drv_exit(rc); \
-    }
+    } \
+    __asm__( \
+        ".section .text.entry, \"ax\", @progbits\n" \
+        ".globl _start\n" \
+        ".type _start, @function\n" \
+        "_start:\n" \
+        "    xorq %rbp, %rbp\n" \
+        "    andq $-16, %rsp\n" \
+        "    call " #fn_name "\n" \
+        "    movl %eax, %edi\n" \
+        "    call __rotex_sys_exit_stub\n" \
+        "    ud2\n" \
+        ".previous\n" \
+    );
 
 #endif /* ROTEX_DRV_SDK_H */

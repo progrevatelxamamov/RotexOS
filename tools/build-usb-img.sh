@@ -55,6 +55,7 @@ mkdir -p \
     "$STAGING_DIR/sbin"
 
 cp kernel/bin/kernel "$STAGING_DIR/boot/kernel"
+python3 "$REPO_ROOT/tools/build_initramfs.py" "$STAGING_DIR/boot/initramfs.tar"
 cp drivers/bin/*.sys "$STAGING_DIR/System/Drivers/"
 cp drivers/bin/*.sys "$STAGING_DIR/lib/modules/"
 cp user/init/bin/init "$STAGING_DIR/sbin/init"

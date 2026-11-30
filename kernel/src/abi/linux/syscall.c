@@ -436,17 +436,29 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
         }
 
         case __NR_newfstatat: {
-            if ((a4 & AT_EMPTY_PATH)) {
+            char kpath[VFS_PATH_MAX];
+            kpath[0] = '\0';
+            if (a2 != 0) {
+                if (strncpy_from_user(kpath, (const char *)a2, sizeof(kpath)) < 0) return -EFAULT;
+            }
+            if ((a4 & AT_EMPTY_PATH) && kpath[0] == '\0') {
                 file_desc_t *fd = proc_get_fd(proc, (int)a1);
                 if (!fd || !fd->vnode) return -EBADF;
                 struct linux_stat st;
                 vfs_stat_node(fd->vnode, &st);
                 return copy_to_user((void *)a3, &st, sizeof(st));
             }
-            char kpath[VFS_PATH_MAX];
-            if (strncpy_from_user(kpath, (const char *)a2, sizeof(kpath)) < 0) return -EFAULT;
+            if (kpath[0] == '\0') return -ENOENT;
+            char dirfd_base[VFS_PATH_MAX];
+            const char *base = proc->cwd;
+            if (kpath[0] != '/' && (int)a1 != AT_FDCWD) {
+                file_desc_t *dfd = proc_get_fd(proc, (int)a1);
+                if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) return -ENOTDIR;
+                vfs_node_build_path(dfd->vnode, dirfd_base, sizeof(dirfd_base));
+                base = dirfd_base;
+            }
             vfs_node_t *vn = NULL;
-            int rc = vfs_resolve(proc->cwd, kpath, !(a4 & AT_SYMLINK_NOFOLLOW), &vn);
+            int rc = vfs_resolve(base, kpath, !(a4 & AT_SYMLINK_NOFOLLOW), &vn);
             if (rc < 0) return rc;
             struct linux_stat st;
             vfs_stat_node(vn, &st);
@@ -666,6 +678,49 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
 
             if (mflags & MAP_FIXED) {
                 vmm_unmap_range(as, target, len, true);
+                /* Trim or split any existing VMAs overlapped by `MAP_FIXED`!
+                 * Dynamic linkers (`ld-linux-x86-64.so.2`) reserve the full library span
+                 * with `mmap(NULL)` first and then overlay `.text`/`.data`/`.bss` using
+                 * `MAP_FIXED` — without updating earlier VMAs, `vmm_find_vma` returns the
+                 * stale initial reservation on demand page faults! */
+                uint64_t irq = spin_lock_irqsave(&as->lock);
+                virt_addr_t fend = target + len;
+                struct vm_area *vma, *tmp;
+                list_for_each_entry_safe(vma, tmp, &as->vma_list, node) {
+                    if (vma->end <= target || vma->start >= fend) continue;
+                    if (vma->start >= target && vma->end <= fend) {
+                        list_del(&vma->node);
+                        kfree(vma);
+                    } else if (vma->start < target && vma->end > fend) {
+                        struct vm_area *tail = kzalloc(sizeof(*tail));
+                        if (tail) {
+                            *tail = *vma;
+                            size_t delta = (size_t)(fend - vma->start);
+                            tail->start = fend;
+                            if (tail->backing_file) {
+                                __atomic_add_fetch(&tail->backing_file->refcount, 1, __ATOMIC_SEQ_CST);
+                                tail->file_offset += delta;
+                                tail->file_filesz = (tail->file_filesz > delta) ? (tail->file_filesz - delta) : 0;
+                            }
+                            list_add(&tail->node, &vma->node);
+                        }
+                        size_t left_len = (size_t)(target - vma->start);
+                        if (vma->file_filesz > left_len) vma->file_filesz = left_len;
+                        vma->end = target;
+                    } else if (vma->start < target) {
+                        size_t left_len = (size_t)(target - vma->start);
+                        if (vma->file_filesz > left_len) vma->file_filesz = left_len;
+                        vma->end = target;
+                    } else {
+                        size_t delta = (size_t)(fend - vma->start);
+                        vma->start = fend;
+                        if (vma->backing_file) {
+                            vma->file_offset += delta;
+                            vma->file_filesz = (vma->file_filesz > delta) ? (vma->file_filesz - delta) : 0;
+                        }
+                    }
+                }
+                spin_unlock_irqrestore(&as->lock, irq);
             }
 
             uint32_t vprot = 0;

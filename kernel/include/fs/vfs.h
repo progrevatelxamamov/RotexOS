@@ -168,7 +168,8 @@ typedef struct file_desc {
 struct process;
 
 void         vfs_init(void);
-vfs_node_t  *vfs_root(void);
+vfs_node_t *vfs_root(void);
+void        vfs_node_build_path(vfs_node_t *node, char *buf, size_t cap);
 
 int          vfs_resolve(const char *cwd, const char *path, bool follow_final_symlink,
                          vfs_node_t **out_node);

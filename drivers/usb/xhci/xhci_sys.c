@@ -594,6 +594,12 @@ void usb_generic_create(usbdev_t *dev) {
     udev.vendor_id    = dd->idVendor;
     udev.product_id   = dd->idProduct;
     r3_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_USB, (uint64_t)&udev, 0, 0, 0);
+    printf("Attached USB %s device %04x:%04x (class=%02x:%02x:%02x) on port %d",
+           (udev.speed == 4) ? "3.x SuperSpeed" : (udev.speed == 3) ? "2.0 HighSpeed"
+         : (udev.speed == 2) ? "1.1 FullSpeed" : "1.0 LowSpeed",
+           udev.vendor_id, udev.product_id,
+           udev.dev_class, udev.dev_subclass, udev.dev_protocol,
+           (int)udev.port_id);
 }
 
 void usb_generic_remove(usbdev_t *dev) {
@@ -705,6 +711,7 @@ static int lp_usb_driver_main(void) {
     }
 
     if (hc_count == 0) {
+        r3_log("libpayload USB core initialized (0 PCI USB host controllers attached)");
         return 0;
     }
 
@@ -730,11 +737,27 @@ static int lp_usb_driver_main(void) {
     }
 }
 
-void _start(void) __attribute__((noreturn, section(".text.entry")));
-void _start(void) {
-    /* Guarantee 16-byte ABI stack alignment (`RSP % 16 == 8` upon `call`) for SSE! */
-    __asm__ volatile("andq $-16, %rsp\n\t");
-    int rc = lp_usb_driver_main();
+int __rotex_lp_usb_entry(void) __attribute__((used));
+int __rotex_lp_usb_entry(void) {
+    return lp_usb_driver_main();
+}
+
+void __rotex_lp_usb_exit(int rc) __attribute__((noreturn, used));
+void __rotex_lp_usb_exit(int rc) {
     r3_syscall5(__NR_exit, (uint64_t)rc, 0, 0, 0, 0);
     for (;;) __asm__ volatile("pause");
 }
+
+__asm__(
+    ".section .text.entry, \"ax\", @progbits\n"
+    ".globl _start\n"
+    ".type _start, @function\n"
+    "_start:\n"
+    "    xorq %rbp, %rbp\n"
+    "    andq $-16, %rsp\n"
+    "    call __rotex_lp_usb_entry\n"
+    "    movl %eax, %edi\n"
+    "    call __rotex_lp_usb_exit\n"
+    "    ud2\n"
+    ".previous\n"
+);

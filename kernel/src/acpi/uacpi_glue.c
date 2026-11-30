@@ -27,9 +27,12 @@
 #include <uacpi/acpi.h>
 #include <uacpi/tables.h>
 #include <uacpi/event.h>
+#include <uacpi/notify.h>
+#include <uacpi/namespace.h>
 #include <uacpi/sleep.h>
 #include <uacpi/utilities.h>
 #include <uacpi/kernel_api.h>
+#include <subsys/subsys.h>
 
 #define MAX_MCFG_SEGMENTS 8
 
@@ -201,6 +204,85 @@ void acpi_early_init(struct limine_rsdp_response *rsdp_resp) {
          (unsigned long long)g_rsdp_phys);
 }
 
+/* ==========================================================================
+ * ACPI Power Button & Sleep Button Handlers (Fixed Event + Control-Method `PNP0C0C`)
+ * ========================================================================== */
+
+#define KEY_POWER_LINUX 116
+
+static int         g_acpi_pwr_evdev = -1;
+static volatile int g_acpi_poweroff_armed = 0;
+static uint64_t    g_acpi_ready_ns = 0;
+
+static void acpi_poweroff_worker_thread(void *arg) {
+    (void)arg;
+    klog(KLOG_NOTICE, "acpi",
+         "Power button pressed! Emitting KEY_POWER (116) and initiating clean ACPI S5 poweroff...");
+    if (g_acpi_pwr_evdev >= 0) {
+        input_push_event(g_acpi_pwr_evdev, EV_KEY, KEY_POWER_LINUX, 1);
+        input_push_event(g_acpi_pwr_evdev, EV_SYN, SYN_REPORT, 0);
+        input_push_event(g_acpi_pwr_evdev, EV_KEY, KEY_POWER_LINUX, 0);
+        input_push_event(g_acpi_pwr_evdev, EV_SYN, SYN_REPORT, 0);
+    }
+    sched_sleep_ms(100);
+    acpi_poweroff();
+}
+
+static void acpi_trigger_power_button(const char *src) {
+    /* Ignore spurious firmware `Notify(\_SB_.PWRB, 0x80)` fired by ASUS/AMI EC
+     * during the first 3 seconds of AML/EC initialization right after boot! */
+    uint64_t now_ns = time_nanoseconds_since_boot();
+    if (g_acpi_ready_ns == 0 || (now_ns - g_acpi_ready_ns) < 3000000000ULL) {
+        klog(KLOG_INFO, "acpi", "Ignored early boot-time firmware power-button pulse from %s", src);
+        return;
+    }
+
+    if (__atomic_exchange_n(&g_acpi_poweroff_armed, 1, __ATOMIC_SEQ_CST) == 0) {
+        thread_t *pt = kthread_create("acpi_pwroff", acpi_poweroff_worker_thread,
+                                      NULL, SCHED_PRIO_REALTIME);
+        if (pt) sched_enqueue(pt);
+    }
+}
+
+static uacpi_interrupt_ret acpi_fixed_power_button_cb(uacpi_handle ctx) {
+    (void)ctx;
+    acpi_trigger_power_button("FADT Fixed Power Button");
+    return UACPI_INTERRUPT_HANDLED;
+}
+
+static uacpi_status acpi_pwrb_notify_cb(uacpi_handle ctx, uacpi_namespace_node *node, uacpi_u64 value) {
+    (void)ctx;
+    (void)node;
+    /* ACPI Spec Section 4.8.2.2.1.2: 0x80 = S0 Power Button Pressed (`PWRB`) */
+    if (value == 0x80) {
+        acpi_trigger_power_button("Control-Method Power Button (PNP0C0C, 0x80)");
+    }
+    return UACPI_STATUS_OK;
+}
+
+static uacpi_status acpi_root_notify_cb(uacpi_handle ctx, uacpi_namespace_node *node, uacpi_u64 value) {
+    (void)ctx;
+    if (node && value == 0x80) {
+        uacpi_object_name nm = uacpi_namespace_node_name(node);
+        if ((nm.text[0] == 'P' && nm.text[1] == 'W' && nm.text[2] == 'R' && nm.text[3] == 'B') ||
+            (nm.text[0] == 'P' && nm.text[1] == 'B' && nm.text[2] == 'T' && nm.text[3] == 'N')) {
+            acpi_trigger_power_button("ACPI Root Notify(PWRB, 0x80)");
+        }
+    }
+    return UACPI_STATUS_OK;
+}
+
+static uacpi_iteration_decision acpi_bind_pwrb_dev_cb(void *user, uacpi_namespace_node *node, uacpi_u32 depth) {
+    (void)user;
+    (void)depth;
+    uacpi_install_notify_handler(node, acpi_pwrb_notify_cb, NULL);
+    const uacpi_char *path = uacpi_namespace_node_generate_absolute_path(node);
+    klog(KLOG_INFO, "acpi", "Bound ACPI Power Button handler to %s (Notify 0x80 -> S5 shutdown)",
+         path ? path : "PNP0C0C");
+    if (path) uacpi_free_absolute_path(path);
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
 int acpi_subsystem_init_full(void) {
     uacpi_status st = uacpi_initialize(0);
     if (uacpi_unlikely_error(st)) {
@@ -217,18 +299,30 @@ int acpi_subsystem_init_full(void) {
     /* Switch ACPI interrupt routing model to APIC (`_PIC(1)`) */
     uacpi_set_interrupt_model(UACPI_INTERRUPT_MODEL_IOAPIC);
 
+    /* Install root catch-all notify listener before namespace init so firmware EC
+     * notifications never spam `ignoring firmware Notify(..., no listeners)` */
+    if (uacpi_namespace_root()) {
+        uacpi_install_notify_handler(uacpi_namespace_root(), acpi_root_notify_cb, NULL);
+    }
+
     st = uacpi_namespace_initialize();
     if (uacpi_unlikely_error(st)) {
         klog(KLOG_WARN, "acpi", "uacpi_namespace_initialize warning: %s",
              uacpi_status_to_string(st));
     }
 
+    /* Register `/dev/input/event*` Power Button + Fixed FADT Power Button + `PNP0C0C` (`\_SB_.PWRB`) */
+    g_acpi_pwr_evdev = input_register_evdev("Power Button", false, true);
+    uacpi_install_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON, acpi_fixed_power_button_cb, NULL);
+    uacpi_find_devices("PNP0C0C", acpi_bind_pwrb_dev_cb, NULL);
+
     st = uacpi_finalize_gpe_initialization();
     if (uacpi_unlikely_error(st)) {
         klog(KLOG_WARN, "acpi", "GPE finalization warning: %s", uacpi_status_to_string(st));
     }
 
-    klog(KLOG_INFO, "acpi", "Full built-in uACPI AML interpreter & APIC routing active");
+    g_acpi_ready_ns = time_nanoseconds_since_boot();
+    klog(KLOG_INFO, "acpi", "Full built-in uACPI AML interpreter, Power Button & APIC routing active");
     return 0;
 }
 

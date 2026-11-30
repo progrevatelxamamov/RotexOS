@@ -454,26 +454,61 @@ virt_addr_t vmm_find_free_region(address_space_t *as, virt_addr_t hint, size_t l
 }
 
 int vmm_protect_range(address_space_t *as, virt_addr_t start, size_t len, uint32_t prot) {
+    start = ALIGN_DOWN(start, PAGE_SIZE);
     virt_addr_t end = ALIGN_UP(start + len, PAGE_SIZE);
-    uint64_t new_flags = vma_prot_to_pte(prot);
+    if (end <= start) return 0;
 
     uint64_t irq = spin_lock_irqsave(&as->lock);
-    struct vm_area *vma;
-    list_for_each_entry(vma, &as->vma_list, node) {
-        if (vma->start < end && vma->end > start) {
-            vma->prot = prot;
+    struct vm_area *vma, *tmp;
+    list_for_each_entry_safe(vma, tmp, &as->vma_list, node) {
+        if (vma->end <= start || vma->start >= end) continue;
+
+        if (vma->start < start) {
+            struct vm_area *mid = kzalloc(sizeof(*mid));
+            if (mid) {
+                *mid = *vma;
+                size_t delta = (size_t)(start - vma->start);
+                mid->start = start;
+                if (mid->backing_file) {
+                    __atomic_add_fetch(&mid->backing_file->refcount, 1, __ATOMIC_SEQ_CST);
+                    mid->file_offset += delta;
+                    mid->file_filesz = (mid->file_filesz > delta) ? (mid->file_filesz - delta) : 0;
+                }
+                if (vma->file_filesz > delta) vma->file_filesz = delta;
+                vma->end = start;
+                list_add(&mid->node, &vma->node);
+                vma = mid;
+            }
         }
+        if (vma->end > end) {
+            struct vm_area *tail = kzalloc(sizeof(*tail));
+            if (tail) {
+                *tail = *vma;
+                size_t delta = (size_t)(end - vma->start);
+                tail->start = end;
+                if (tail->backing_file) {
+                    __atomic_add_fetch(&tail->backing_file->refcount, 1, __ATOMIC_SEQ_CST);
+                    tail->file_offset += delta;
+                    tail->file_filesz = (tail->file_filesz > delta) ? (tail->file_filesz - delta) : 0;
+                }
+                if (vma->file_filesz > delta) vma->file_filesz = delta;
+                vma->end = end;
+                list_add(&tail->node, &vma->node);
+            }
+        }
+        vma->prot = prot;
     }
 
-    for (virt_addr_t va = ALIGN_DOWN(start, PAGE_SIZE); va < end; va += PAGE_SIZE) {
+    for (virt_addr_t va = start; va < end; va += PAGE_SIZE) {
         uint64_t *pte = vmm_get_pte(as, va, false);
         if (pte && (*pte & PTE_PRESENT)) {
+            uint64_t page_flags = vma_prot_to_pte(prot);
             phys_addr_t pa = *pte & PTE_ADDR_MASK;
             uint64_t preserve = *pte & (PTE_MMIO | PTE_COW);
             if (preserve & PTE_COW) {
-                new_flags &= ~PTE_WRITABLE;
+                page_flags &= ~PTE_WRITABLE;
             }
-            *pte = pa | new_flags | preserve;
+            *pte = pa | page_flags | preserve;
             invlpg(va);
         }
     }

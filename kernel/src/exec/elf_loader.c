@@ -272,7 +272,7 @@ static int setup_sysv_user_stack(process_t *proc, const char *exec_path,
     }
 
     /* Compute 16-byte stack alignment at entry (`(rsp % 16) == 0` before `argc`) */
-    const size_t auxv_pairs = 15;
+    const size_t auxv_pairs = 14;
     size_t total_qwords = 1 + (size_t)argc + 1 + (size_t)envc + 1 + (auxv_pairs * 2);
     sp = ALIGN_DOWN(sp, 16);
     if (total_qwords & 1) {
@@ -280,8 +280,7 @@ static int setup_sysv_user_stack(process_t *proc, const char *exec_path,
     }
 
     /* Push Auxiliary Vector (`auxv`) in reverse so `AT_NULL` sits at the end */
-    uint64_t auxv[15][2] = {
-        { AT_SYSINFO_EHDR, res->vdso_base   },
+    uint64_t auxv[14][2] = {
         { AT_PHDR,         res->phdr_vaddr  },
         { AT_PHENT,        res->phent       },
         { AT_PHNUM,        res->phnum       },
