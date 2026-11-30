@@ -69,11 +69,6 @@ def collect_ldd_deps(binary_path: str) -> dict[str, str]:
             if parts and os.path.isfile(parts[0]):
                 guest = parts[0]
                 deps[guest] = os.path.realpath(parts[0])
-                # Also mirror into `/lib/<soname>` & `/lib64/<soname>` so both Debian and Arch paths work
-                soname = line.split("=>", 1)[0].strip()
-                if soname and "/" not in soname:
-                    deps[f"/lib/{soname}"] = os.path.realpath(parts[0])
-                    deps[f"/usr/lib/{soname}"] = os.path.realpath(parts[0])
         else:
             m = re.match(r"^(/\S+)", line)
             if m and os.path.isfile(m.group(1)):

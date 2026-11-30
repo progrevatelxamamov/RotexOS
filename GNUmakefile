@@ -38,7 +38,7 @@ iso: $(IMAGE_NAME).iso
 # Build bootable BIOS + UEFI USB flash drive `.img` (`rotexos-usb.img`) without root/mtools/sgdisk
 usb-img: $(IMAGE_NAME)-usb.img
 
-$(IMAGE_NAME)-usb.img: kernel drivers user-init
+$(IMAGE_NAME)-usb.img: kernel drivers user-init tools/build_initramfs.py limine.conf
 	./tools/build-usb-img.sh $@
 
 all-hdd: $(IMAGE_NAME).hdd
@@ -112,10 +112,14 @@ drivers: ensure-deps
 user-init: ensure-deps
 	$(MAKE) -C user/init
 
-$(IMAGE_NAME).iso: limine-binary/limine kernel drivers user-init
+initramfs.tar: tools/build_initramfs.py
+	python3 tools/build_initramfs.py $@
+
+$(IMAGE_NAME).iso: limine-binary/limine kernel drivers user-init initramfs.tar
 	rm -rf iso_root
 	mkdir -p iso_root/boot iso_root/boot/limine iso_root/System/Drivers iso_root/sbin iso_root/EFI/BOOT
 	cp -v kernel/bin/kernel iso_root/boot/
+	cp -v initramfs.tar iso_root/boot/initramfs.tar
 	cp -v drivers/bin/*.sys iso_root/System/Drivers/
 	cp -v user/init/bin/init iso_root/sbin/init
 	cp -v limine.conf limine-binary/limine-bios.sys limine-binary/limine-bios-cd.bin limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
@@ -129,7 +133,7 @@ $(IMAGE_NAME).iso: limine-binary/limine kernel drivers user-init
 	./limine-binary/limine bios-install $(IMAGE_NAME).iso
 	rm -rf iso_root
 
-$(IMAGE_NAME).hdd: limine-binary/limine kernel drivers user-init
+$(IMAGE_NAME).hdd: limine-binary/limine kernel drivers user-init initramfs.tar
 	rm -f $(IMAGE_NAME).hdd
 	dd if=/dev/zero bs=1024k count=0 seek=$(HDD_SIZE) of=$(IMAGE_NAME).hdd
 	PATH=$$PATH:/usr/sbin:/sbin sgdisk $(IMAGE_NAME).hdd -n 1:$(HDD_PART_START):$(HDD_PART_END) -t 1:ef00 -m 1
@@ -137,6 +141,7 @@ $(IMAGE_NAME).hdd: limine-binary/limine kernel drivers user-init
 	mformat -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) -T $(HDD_PART_SECTORS) -h $(HDD_HEADS) -s $(HDD_SECTORS_PER_TRACK) ::
 	mmd -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/System ::/System/Drivers ::/sbin
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) kernel/bin/kernel ::/boot
+	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) initramfs.tar ::/boot/initramfs.tar
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) drivers/bin/*.sys ::/System/Drivers
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) user/init/bin/init ::/sbin/init
 	mcopy -i $(IMAGE_NAME).hdd@@$(HDD_PART_OFFSET) limine.conf limine-binary/limine-bios.sys ::/boot/limine
