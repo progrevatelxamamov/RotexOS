@@ -97,6 +97,71 @@ struct k_iovec {
     size_t iov_len;
 };
 
+static char g_uts_hostname[65]   = "rotexos";
+static char g_uts_domainname[65] = "localdomain";
+static spinlock_t g_uts_lock     = SPINLOCK_INIT;
+
+void rotex_get_hostname(char *out, size_t cap) {
+    uint64_t irq = spin_lock_irqsave(&g_uts_lock);
+    strlcpy(out, g_uts_hostname, cap);
+    spin_unlock_irqrestore(&g_uts_lock, irq);
+}
+
+void rotex_set_hostname(const char *s, size_t len) {
+    uint64_t irq = spin_lock_irqsave(&g_uts_lock);
+    size_t cp = MIN(len, sizeof(g_uts_hostname) - 1);
+    memcpy(g_uts_hostname, s, cp);
+    g_uts_hostname[cp] = '\0';
+    spin_unlock_irqrestore(&g_uts_lock, irq);
+}
+
+void rotex_get_domainname(char *out, size_t cap) {
+    uint64_t irq = spin_lock_irqsave(&g_uts_lock);
+    strlcpy(out, g_uts_domainname, cap);
+    spin_unlock_irqrestore(&g_uts_lock, irq);
+}
+
+void rotex_set_domainname(const char *s, size_t len) {
+    uint64_t irq = spin_lock_irqsave(&g_uts_lock);
+    size_t cp = MIN(len, sizeof(g_uts_domainname) - 1);
+    memcpy(g_uts_domainname, s, cp);
+    g_uts_domainname[cp] = '\0';
+    spin_unlock_irqrestore(&g_uts_lock, irq);
+}
+
+/* Linux `struct statx` (256 bytes, Linux 4.11+) */
+struct linux_statx_ts {
+    int64_t  tv_sec;
+    uint32_t tv_nsec;
+    int32_t  __reserved;
+};
+
+struct linux_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct linux_statx_ts stx_atime;
+    struct linux_statx_ts stx_btime;
+    struct linux_statx_ts stx_ctime;
+    struct linux_statx_ts stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint64_t __spare2;
+    uint64_t __spare3[12];
+};
+
 /* Helper: copy user argv[] / envp[] string array into kernel heap */
 static int copy_string_array_from_user(const char *const *uarr, char ***out_karr) {
     char **karr = kzalloc(128 * sizeof(char *));
@@ -136,6 +201,19 @@ static void free_string_array(char **karr) {
         kfree(karr[i]);
     }
     kfree(karr);
+}
+
+int linux_execve_user(const char *kpath, const char *const *uargv,
+                      const char *const *uenvp, struct interrupt_frame *frame) {
+    char **kargv = NULL, **kenvp = NULL;
+    int rc = copy_string_array_from_user(uargv, &kargv);
+    if (rc < 0) return rc;
+    rc = copy_string_array_from_user(uenvp, &kenvp);
+    if (rc < 0) { free_string_array(kargv); return rc; }
+    rc = sys_execve_internal(kpath, kargv, kenvp, frame);
+    free_string_array(kargv);
+    free_string_array(kenvp);
+    return rc;
 }
 
 /* Core `fork` / `clone` implementation (supports CoW processes AND pthread `CLONE_VM | CLONE_THREAD`) */
@@ -467,18 +545,87 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
         }
 
         case __NR_statx: {
-            /* Return -ENOSYS so glibc transparently falls back to `newfstatat` */
-            return -ENOSYS;
+            char kpath[VFS_PATH_MAX];
+            kpath[0] = '\0';
+            if (a2 != 0 && strncpy_from_user(kpath, (const char *)a2, sizeof(kpath)) < 0) {
+                return -EFAULT;
+            }
+            vfs_node_t *vn = NULL;
+            if ((a3 & AT_EMPTY_PATH) && kpath[0] == '\0') {
+                file_desc_t *fd = proc_get_fd(proc, (int)a1);
+                if (!fd || !fd->vnode) return -EBADF;
+                vn = fd->vnode;
+            } else {
+                if (kpath[0] == '\0') return -ENOENT;
+                char dirfd_base[VFS_PATH_MAX];
+                const char *base = proc->cwd;
+                if (kpath[0] != '/' && (int)a1 != AT_FDCWD) {
+                    file_desc_t *dfd = proc_get_fd(proc, (int)a1);
+                    if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) return -ENOTDIR;
+                    vfs_node_build_path(dfd->vnode, dirfd_base, sizeof(dirfd_base));
+                    base = dirfd_base;
+                }
+                int rc = vfs_resolve(base, kpath, !(a3 & AT_SYMLINK_NOFOLLOW), &vn);
+                if (rc < 0) return rc;
+            }
+            struct linux_stat st;
+            vfs_stat_node(vn, &st);
+            struct linux_statx sx;
+            memset(&sx, 0, sizeof(sx));
+            sx.stx_mask      = 0x0FFFU; /* STATX_BASIC_STATS | STATX_BTIME */
+            sx.stx_blksize   = 4096;
+            sx.stx_nlink     = (uint32_t)st.st_nlink;
+            sx.stx_uid       = st.st_uid;
+            sx.stx_gid       = st.st_gid;
+            sx.stx_mode      = (uint16_t)st.st_mode;
+            sx.stx_ino       = st.st_ino;
+            sx.stx_size      = (uint64_t)st.st_size;
+            sx.stx_blocks    = (uint64_t)st.st_blocks;
+            sx.stx_atime.tv_sec = st.st_atime_sec;
+            sx.stx_mtime.tv_sec = st.st_mtime_sec;
+            sx.stx_ctime.tv_sec = st.st_ctime_sec;
+            sx.stx_btime.tv_sec = st.st_ctime_sec;
+            sx.stx_rdev_major = (uint32_t)(st.st_rdev >> 8);
+            sx.stx_rdev_minor = (uint32_t)(st.st_rdev & 0xFFU);
+            sx.stx_dev_major  = 0;
+            sx.stx_dev_minor  = 1;
+            sx.stx_mnt_id     = 1;
+            return copy_to_user((void *)a5, &sx, sizeof(sx));
         }
 
         case __NR_access:
         case __NR_faccessat:
         case __NR_faccessat2: {
-            const char *up = (nr == __NR_access) ? (const char *)a1 : (const char *)a2;
+            int dirfd         = (nr == __NR_access) ? AT_FDCWD : (int)a1;
+            const char *up    = (nr == __NR_access) ? (const char *)a1 : (const char *)a2;
+            uint32_t amode    = (nr == __NR_access) ? (uint32_t)a2     : (uint32_t)a3;
+            uint32_t aflags   = (nr == __NR_faccessat2) ? (uint32_t)a4 : 0;
             char kpath[VFS_PATH_MAX];
             if (strncpy_from_user(kpath, up, sizeof(kpath)) < 0) return -EFAULT;
+            char dirfd_base[VFS_PATH_MAX];
+            const char *base = proc->cwd;
+            if (kpath[0] != '/' && dirfd != AT_FDCWD) {
+                file_desc_t *dfd = proc_get_fd(proc, dirfd);
+                if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) return -ENOTDIR;
+                vfs_node_build_path(dfd->vnode, dirfd_base, sizeof(dirfd_base));
+                base = dirfd_base;
+            }
             vfs_node_t *vn = NULL;
-            return vfs_resolve(proc->cwd, kpath, true, &vn);
+            int rc = vfs_resolve(base, kpath, !(aflags & AT_SYMLINK_NOFOLLOW), &vn);
+            if (rc < 0) return rc;
+            /* Check execute/write/read permission bits when non-root */
+            uid_t check_uid = (aflags & 0x200 /* AT_EACCESS */) ? proc->euid : proc->uid;
+            if (check_uid != 0 && amode != 0) {
+                uint32_t bits = (check_uid == vn->uid) ? ((vn->mode >> 6) & 7U)
+                              : (proc->gid == vn->gid) ? ((vn->mode >> 3) & 7U)
+                              : (vn->mode & 7U);
+                if ((amode & 4U) && !(bits & 4U)) return -EACCES;
+                if ((amode & 2U) && !(bits & 2U)) return -EACCES;
+                if ((amode & 1U) && !(bits & 1U)) return -EACCES;
+            } else if (check_uid == 0 && (amode & 1U) && !S_ISDIR(vn->mode) && !(vn->mode & 0111U)) {
+                return -EACCES;
+            }
+            return 0;
         }
 
         case __NR_dup: {
@@ -613,26 +760,124 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             return rl;
         }
 
+        case __NR_truncate: {
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, (const char *)a1, sizeof(kpath)) < 0) return -EFAULT;
+            vfs_node_t *vn = NULL;
+            int rc = vfs_resolve(proc->cwd, kpath, true, &vn);
+            if (rc < 0) return rc;
+            if (S_ISDIR(vn->mode)) return -EISDIR;
+            if (vn->ops && vn->ops->truncate) return vn->ops->truncate(vn, a2);
+            return -EROFS;
+        }
+
         case __NR_ftruncate: {
             file_desc_t *fd = proc_get_fd(proc, (int)a1);
             if (!fd || !fd->vnode) return -EBADF;
             if (fd->vnode->ops && fd->vnode->ops->truncate) {
                 return fd->vnode->ops->truncate(fd->vnode, a2);
             }
+            return -EINVAL;
+        }
+
+        case __NR_unlink: {
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, (const char *)a1, sizeof(kpath)) < 0) return -EFAULT;
+            return vfs_unlink_at(proc, AT_FDCWD, kpath, 0);
+        }
+
+        case __NR_rmdir: {
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, (const char *)a1, sizeof(kpath)) < 0) return -EFAULT;
+            return vfs_unlink_at(proc, AT_FDCWD, kpath, AT_REMOVEDIR);
+        }
+
+        case __NR_unlinkat: {
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, (const char *)a2, sizeof(kpath)) < 0) return -EFAULT;
+            return vfs_unlink_at(proc, (int)a1, kpath, (int)a3);
+        }
+
+        case __NR_chmod:
+        case __NR_fchmodat:
+        case __NR_fchmodat2: {
+            int dirfd      = (nr == __NR_chmod) ? AT_FDCWD : (int)a1;
+            const char *up = (nr == __NR_chmod) ? (const char *)a1 : (const char *)a2;
+            mode_t mode    = (nr == __NR_chmod) ? (mode_t)a2       : (mode_t)a3;
+            uint32_t fl    = (nr == __NR_chmod) ? 0                : (uint32_t)a4;
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, up, sizeof(kpath)) < 0) return -EFAULT;
+            char dbuf[VFS_PATH_MAX];
+            const char *base = proc->cwd;
+            if (kpath[0] != '/' && dirfd != AT_FDCWD) {
+                file_desc_t *dfd = proc_get_fd(proc, dirfd);
+                if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) return -ENOTDIR;
+                vfs_node_build_path(dfd->vnode, dbuf, sizeof(dbuf));
+                base = dbuf;
+            }
+            vfs_node_t *vn = NULL;
+            int rc = vfs_resolve(base, kpath, !(fl & AT_SYMLINK_NOFOLLOW), &vn);
+            if (rc < 0) return rc;
+            vn->mode = (vn->mode & S_IFMT) | (mode & 07777U);
+            vn->mtime = time_realtime_sec();
             return 0;
         }
 
-        case __NR_unlink:
-        case __NR_unlinkat:
-        case __NR_rmdir:
-        case __NR_chmod:
-        case __NR_fchmod:
+        case __NR_fchmod: {
+            file_desc_t *fd = proc_get_fd(proc, (int)a1);
+            if (!fd || !fd->vnode) return -EBADF;
+            fd->vnode->mode = (fd->vnode->mode & S_IFMT) | ((mode_t)a2 & 07777U);
+            fd->vnode->mtime = time_realtime_sec();
+            return 0;
+        }
+
         case __NR_chown:
-        case __NR_fchown:
+        case __NR_lchown:
+        case __NR_fchownat: {
+            int dirfd      = (nr == __NR_fchownat) ? (int)a1 : AT_FDCWD;
+            const char *up = (nr == __NR_fchownat) ? (const char *)a2 : (const char *)a1;
+            uid_t new_uid  = (nr == __NR_fchownat) ? (uid_t)a3        : (uid_t)a2;
+            gid_t new_gid  = (nr == __NR_fchownat) ? (gid_t)a4        : (gid_t)a3;
+            bool follow    = (nr == __NR_chown) || (nr == __NR_fchownat && !(a5 & AT_SYMLINK_NOFOLLOW));
+            char kpath[VFS_PATH_MAX];
+            if (strncpy_from_user(kpath, up, sizeof(kpath)) < 0) return -EFAULT;
+            char dbuf[VFS_PATH_MAX];
+            const char *base = proc->cwd;
+            if (kpath[0] != '/' && dirfd != AT_FDCWD) {
+                file_desc_t *dfd = proc_get_fd(proc, dirfd);
+                if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) return -ENOTDIR;
+                vfs_node_build_path(dfd->vnode, dbuf, sizeof(dbuf));
+                base = dbuf;
+            }
+            vfs_node_t *vn = NULL;
+            int rc = vfs_resolve(base, kpath, follow, &vn);
+            if (rc < 0) return rc;
+            if (new_uid != (uid_t)-1) vn->uid = new_uid;
+            if (new_gid != (gid_t)-1) vn->gid = new_gid;
+            return 0;
+        }
+
+        case __NR_fchown: {
+            file_desc_t *fd = proc_get_fd(proc, (int)a1);
+            if (!fd || !fd->vnode) return -EBADF;
+            if ((uid_t)a2 != (uid_t)-1) fd->vnode->uid = (uid_t)a2;
+            if ((gid_t)a3 != (gid_t)-1) fd->vnode->gid = (gid_t)a3;
+            return 0;
+        }
+
         case __NR_fsync:
         case __NR_fdatasync:
-        case __NR_umask:
+        case __NR_syncfs: {
+            file_desc_t *fd = proc_get_fd(proc, (int)a1);
+            if (!fd) return -EBADF;
             return 0;
+        }
+
+        case __NR_umask: {
+            mode_t old_mask = proc->umask;
+            proc->umask = (mode_t)a1 & 0777U;
+            return old_mask;
+        }
 
         case __NR_chroot: {
             char kpath[VFS_PATH_MAX];
@@ -641,7 +886,8 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             int rc = vfs_resolve(proc->cwd, kpath, true, &vn);
             if (rc < 0) return rc;
             if (!S_ISDIR(vn->mode)) return -ENOTDIR;
-            strlcpy(proc->cwd, kpath, sizeof(proc->cwd));
+            vfs_node_build_path(vn, proc->root_dir, sizeof(proc->root_dir));
+            strlcpy(proc->cwd, proc->root_dir, sizeof(proc->cwd));
             return 0;
         }
 
@@ -766,9 +1012,28 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             return 0;
         }
 
-        case __NR_madvise:
-        case __NR_msync:
+        case __NR_madvise: {
+            if (a2 == 0) return 0;
+            virt_addr_t start_va = ALIGN_DOWN(a1, PAGE_SIZE);
+            size_t span          = ALIGN_UP((size_t)a2, PAGE_SIZE);
+            int advice           = (int)a3;
+            /* MADV_DONTNEED (4) or MADV_FREE (8): unmap anonymous pages so next fault gets fresh zeroed pages! */
+            if (advice == 4 || advice == 8) {
+                struct vm_area *vma = vmm_find_vma(proc->aspace, start_va);
+                if (!vma) return -ENOMEM;
+                if (vma->flags & VMA_ANONYMOUS) {
+                    vmm_unmap_range(proc->aspace, start_va, span, true);
+                }
+            }
             return 0;
+        }
+
+        case __NR_msync: {
+            if (a1 & (PAGE_SIZE - 1)) return -EINVAL;
+            if (a2 == 0) return 0;
+            if (!vmm_find_vma(proc->aspace, a1)) return -ENOMEM;
+            return 0;
+        }
 
         /* ---------------- Process, Threading, TLS & Execution ---------------- */
         case __NR_fork:
@@ -814,19 +1079,39 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             pid_t target = (pid_t)a1;
             int *ustatus = (int *)a2;
             int options  = (int)a3;
+            void *urusage = (void *)a4;
 
             for (;;) {
                 bool has_children = false;
                 process_t *child;
                 list_for_each_entry(child, &proc->children_list, sibling_node) {
                     if (target > 0 && child->pid != target) continue;
+                    if (target == 0 && child->pgid != proc->pgid) continue;
+                    if (target < -1 && child->pgid != -target) continue;
                     has_children = true;
                     if (child->exited) {
                         pid_t cpid = child->pid;
-                        int wstatus = (child->exit_code & 0xFF) << 8;
-                        if (ustatus) copy_to_user(ustatus, &wstatus, sizeof(wstatus));
+                        int wstatus = child->term_sig
+                                    ? (child->term_sig & 0x7F)
+                                    : ((child->exit_code & 0xFF) << 8);
+                        if (ustatus && copy_to_user(ustatus, &wstatus, sizeof(wstatus)) < 0)
+                            return -EFAULT;
+                        if (urusage) {
+                            uint64_t ru[18];
+                            memset(ru, 0, sizeof(ru));
+                            uint64_t u_us = child->utime_ticks * 1000ULL;
+                            uint64_t s_us = child->stime_ticks * 1000ULL;
+                            ru[0] = u_us / 1000000ULL; ru[1] = u_us % 1000000ULL;
+                            ru[2] = s_us / 1000000ULL; ru[3] = s_us % 1000000ULL;
+                            copy_to_user(urusage, ru, sizeof(ru));
+                        }
                         list_del(&child->sibling_node);
                         return cpid;
+                    }
+                    if ((options & 2 /* WUNTRACED */) && child->stopped) {
+                        int wstatus = (19 /* SIGSTOP */ << 8) | 0x7F;
+                        if (ustatus) copy_to_user(ustatus, &wstatus, sizeof(wstatus));
+                        return child->pid;
                     }
                 }
                 if (!has_children) return -ECHILD;
@@ -868,14 +1153,64 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             return cur_t->tid;
 
         case __NR_set_robust_list:
+            if (a2 != 24) return -EINVAL;
             cur_t->robust_list_head = a1;
             return 0;
 
-        case __NR_rseq:
-            return -ENOSYS; /* glibc cleanly disables rseq on -ENOSYS */
-
-        case __NR_prctl:
+        case __NR_get_robust_list: {
+            thread_t *tt = (a1 == 0) ? cur_t : thread_find_by_tid((tid_t)a1);
+            if (!tt) return -ESRCH;
+            size_t sz = 24;
+            if (a2 && copy_to_user((void *)a2, &tt->robust_list_head, sizeof(uint64_t)) < 0) return -EFAULT;
+            if (a3 && copy_to_user((void *)a3, &sz, sizeof(size_t)) < 0) return -EFAULT;
             return 0;
+        }
+
+        case __NR_rseq: {
+            uint32_t flags = (uint32_t)a3;
+            if (flags & 1U /* RSEQ_FLAG_UNREGISTER */) {
+                if (cur_t->rseq_abi_va != a1) return -EINVAL;
+                cur_t->rseq_abi_va = 0;
+                cur_t->rseq_len = 0;
+                return 0;
+            }
+            if ((uint32_t)a2 < 32U || (a1 & 31ULL) != 0) return -EINVAL;
+            if (cur_t->rseq_abi_va && cur_t->rseq_abi_va != a1) return -EBUSY;
+            cur_t->rseq_abi_va = a1;
+            cur_t->rseq_len = (uint32_t)a2;
+            uint32_t cid = this_cpu_id();
+            copy_to_user((uint8_t *)a1 + 0, &cid, 4);
+            copy_to_user((uint8_t *)a1 + 4, &cid, 4);
+            return 0;
+        }
+
+        case __NR_prctl: {
+            int opt = (int)a1;
+            if (opt == 1)  { proc->pdeathsig = (int)a2; return 0; } /* PR_SET_PDEATHSIG */
+            if (opt == 2)  { return a2 ? copy_to_user((void *)a2, &proc->pdeathsig, 4) : -EFAULT; }
+            if (opt == 3)  { return proc->dumpable ? 1 : 0; }       /* PR_GET_DUMPABLE */
+            if (opt == 4)  { proc->dumpable = (a2 != 0); return 0; }/* PR_SET_DUMPABLE */
+            if (opt == 15) { /* PR_SET_NAME */
+                char tname[17];
+                if (strncpy_from_user(tname, (const char *)a2, sizeof(tname)) < 0) return -EFAULT;
+                tname[16] = '\0';
+                strlcpy(cur_t->name, tname, sizeof(cur_t->name));
+                return 0;
+            }
+            if (opt == 16) { /* PR_GET_NAME */
+                char tname[16];
+                memset(tname, 0, sizeof(tname));
+                strlcpy(tname, cur_t->name, sizeof(tname));
+                return copy_to_user((void *)a2, tname, 16);
+            }
+            if (opt == 23) return 1; /* PR_CAPBSET_READ */
+            if (opt == 29) { cur_t->timer_slack_ns = a2 ? a2 : 50000ULL; return 0; } /* PR_SET_TIMERSLACK */
+            if (opt == 30) return (int64_t)cur_t->timer_slack_ns;                    /* PR_GET_TIMERSLACK */
+            if (opt == 36) { proc->child_subreaper = (a2 != 0); return 0; }          /* PR_SET_CHILD_SUBREAPER */
+            if (opt == 37) return a2 ? copy_to_user((void *)a2, &proc->child_subreaper, 4) : -EFAULT;
+            if (opt == 38 || opt == 39) return 0; /* PR_SET/GET_NO_NEW_PRIVS */
+            return 0;
+        }
 
         case __NR_getpid:  return proc->pid;
         case __NR_getppid: return proc->ppid;
@@ -885,26 +1220,104 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
         case __NR_getgid:  return proc->gid;
         case __NR_getegid: return proc->egid;
         case __NR_getpgrp: return proc->pgid;
-        case __NR_getpgid: return proc->pgid;
-        case __NR_setpgid: proc->pgid = a2 ? (pid_t)a2 : proc->pid; return 0;
-        case __NR_setsid:  proc->sid = proc->pid; return proc->sid;
-        case __NR_setuid:
-        case __NR_setgid:
-        case __NR_setresuid:
-        case __NR_setresgid:
+        case __NR_getpgid: {
+            if (a1 == 0) return proc->pgid;
+            process_t *tp = process_find_by_pid((pid_t)a1);
+            return tp ? tp->pgid : -ESRCH;
+        }
+        case __NR_getsid: {
+            if (a1 == 0) return proc->sid;
+            process_t *tp = process_find_by_pid((pid_t)a1);
+            return tp ? tp->sid : -ESRCH;
+        }
+        case __NR_setpgid: {
+            process_t *tp = (a1 == 0) ? proc : process_find_by_pid((pid_t)a1);
+            if (!tp) return -ESRCH;
+            tp->pgid = a2 ? (pid_t)a2 : tp->pid;
             return 0;
+        }
+        case __NR_setsid:
+            proc->sid = proc->pid;
+            proc->pgid = proc->pid;
+            return proc->sid;
+        case __NR_setuid: {
+            uid_t u = (uid_t)a1;
+            if (proc->euid == 0) { proc->uid = proc->euid = proc->suid = proc->fsuid = u; return 0; }
+            if (u == proc->uid || u == proc->suid) { proc->euid = proc->fsuid = u; return 0; }
+            return -EPERM;
+        }
+        case __NR_setgid: {
+            gid_t g = (gid_t)a1;
+            if (proc->euid == 0) { proc->gid = proc->egid = proc->sgid = proc->fsgid = g; return 0; }
+            if (g == proc->gid || g == proc->sgid) { proc->egid = proc->fsgid = g; return 0; }
+            return -EPERM;
+        }
+        case __NR_setreuid: {
+            uid_t ruid = (uid_t)a1, euid = (uid_t)a2;
+            if (ruid != (uid_t)-1) proc->uid = ruid;
+            if (euid != (uid_t)-1) { proc->euid = proc->fsuid = euid; proc->suid = euid; }
+            return 0;
+        }
+        case __NR_setregid: {
+            gid_t rgid = (gid_t)a1, egid = (gid_t)a2;
+            if (rgid != (gid_t)-1) proc->gid = rgid;
+            if (egid != (gid_t)-1) { proc->egid = proc->fsgid = egid; proc->sgid = egid; }
+            return 0;
+        }
+        case __NR_setresuid: {
+            uid_t r = (uid_t)a1, e = (uid_t)a2, s = (uid_t)a3;
+            if (r != (uid_t)-1) proc->uid = r;
+            if (e != (uid_t)-1) proc->euid = proc->fsuid = e;
+            if (s != (uid_t)-1) proc->suid = s;
+            return 0;
+        }
+        case __NR_setresgid: {
+            gid_t r = (gid_t)a1, e = (gid_t)a2, s = (gid_t)a3;
+            if (r != (gid_t)-1) proc->gid = r;
+            if (e != (gid_t)-1) proc->egid = proc->fsgid = e;
+            if (s != (gid_t)-1) proc->sgid = s;
+            return 0;
+        }
+        case __NR_setfsuid: {
+            uid_t old = proc->fsuid;
+            if (proc->euid == 0 || (uid_t)a1 == proc->uid || (uid_t)a1 == proc->euid || (uid_t)a1 == proc->suid)
+                proc->fsuid = (uid_t)a1;
+            return old;
+        }
+        case __NR_setfsgid: {
+            gid_t old = proc->fsgid;
+            if (proc->euid == 0 || (gid_t)a1 == proc->gid || (gid_t)a1 == proc->egid || (gid_t)a1 == proc->sgid)
+                proc->fsgid = (gid_t)a1;
+            return old;
+        }
+        case __NR_getgroups: {
+            int sz = (int)a1;
+            if (sz < 0) return -EINVAL;
+            if (sz == 0) return (int64_t)proc->ngroups;
+            if ((uint32_t)sz < proc->ngroups) return -EINVAL;
+            if (proc->ngroups > 0 && copy_to_user((void *)a2, proc->sup_groups, proc->ngroups * sizeof(gid_t)) < 0)
+                return -EFAULT;
+            return (int64_t)proc->ngroups;
+        }
+        case __NR_setgroups: {
+            size_t sz = (size_t)a1;
+            if (sz > 32) return -EINVAL;
+            if (proc->euid != 0) return -EPERM;
+            if (sz > 0 && copy_from_user(proc->sup_groups, (const void *)a2, sz * sizeof(gid_t)) < 0)
+                return -EFAULT;
+            proc->ngroups = (uint32_t)sz;
+            return 0;
+        }
         case __NR_getresuid: {
-            uid_t z = proc->uid;
-            if (a1) copy_to_user((void *)a1, &z, 4);
-            if (a2) copy_to_user((void *)a2, &z, 4);
-            if (a3) copy_to_user((void *)a3, &z, 4);
+            if (a1 && copy_to_user((void *)a1, &proc->uid,  4) < 0) return -EFAULT;
+            if (a2 && copy_to_user((void *)a2, &proc->euid, 4) < 0) return -EFAULT;
+            if (a3 && copy_to_user((void *)a3, &proc->suid, 4) < 0) return -EFAULT;
             return 0;
         }
         case __NR_getresgid: {
-            gid_t z = proc->gid;
-            if (a1) copy_to_user((void *)a1, &z, 4);
-            if (a2) copy_to_user((void *)a2, &z, 4);
-            if (a3) copy_to_user((void *)a3, &z, 4);
+            if (a1 && copy_to_user((void *)a1, &proc->gid,  4) < 0) return -EFAULT;
+            if (a2 && copy_to_user((void *)a2, &proc->egid, 4) < 0) return -EFAULT;
+            if (a3 && copy_to_user((void *)a3, &proc->sgid, 4) < 0) return -EFAULT;
             return 0;
         }
 
@@ -918,12 +1331,12 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
                 char domainname[65];
             } uts;
             memset(&uts, 0, sizeof(uts));
-            strlcpy(uts.sysname,    "Linux",            sizeof(uts.sysname));
-            strlcpy(uts.nodename,   "rotexos",          sizeof(uts.nodename));
-            strlcpy(uts.release,    "6.12.0-rotexos",   sizeof(uts.release));
-            strlcpy(uts.version,    "#1 SMP PREEMPT RotexOS Ring-3 .sys Hybrid", sizeof(uts.version));
-            strlcpy(uts.machine,    "x86_64",           sizeof(uts.machine));
-            strlcpy(uts.domainname, "localdomain",      sizeof(uts.domainname));
+            strlcpy(uts.sysname,  "Linux",          sizeof(uts.sysname));
+            rotex_get_hostname(uts.nodename,        sizeof(uts.nodename));
+            strlcpy(uts.release,  "6.12.0-rotexos", sizeof(uts.release));
+            strlcpy(uts.version,  "#1 SMP PREEMPT RotexOS Ring-3 .sys Hybrid", sizeof(uts.version));
+            strlcpy(uts.machine,  "x86_64",         sizeof(uts.machine));
+            rotex_get_domainname(uts.domainname,    sizeof(uts.domainname));
             return copy_to_user((void *)a1, &uts, sizeof(uts));
         }
 
@@ -942,24 +1355,29 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             si.uptime   = (int64_t)time_monotonic_sec();
             si.totalram = pmm_total_bytes();
             si.freeram  = pmm_free_bytes();
-            si.procs    = 16;
+            si.procs    = (uint16_t)sched_count_processes();
             si.mem_unit = 1;
             return copy_to_user((void *)a1, &si, sizeof(si));
         }
 
         case __NR_prlimit64: {
-            if (a4) {
-                struct { uint64_t rlim_cur, rlim_max; } rl = { 8ULL * 1024 * 1024, UINT64_MAX };
-                if (a2 == 7) { rl.rlim_cur = MAX_FD_PER_PROC; rl.rlim_max = MAX_FD_PER_PROC; }
-                copy_to_user((void *)a4, &rl, sizeof(rl));
-            }
+            process_t *tp = (a1 == 0) ? proc : process_find_by_pid((pid_t)a1);
+            if (!tp) return -ESRCH;
+            uint32_t res = (uint32_t)a2;
+            if (res >= 16) return -EINVAL;
+            if (a4 && copy_to_user((void *)a4, &tp->rlimits[res], 16) < 0) return -EFAULT;
+            if (a3 && copy_from_user(&tp->rlimits[res], (const void *)a3, 16) < 0) return -EFAULT;
             return 0;
         }
 
         case __NR_getrlimit: {
-            struct { uint64_t rlim_cur, rlim_max; } rl = { 8ULL * 1024 * 1024, UINT64_MAX };
-            if (a1 == 7) { rl.rlim_cur = MAX_FD_PER_PROC; rl.rlim_max = MAX_FD_PER_PROC; }
-            return copy_to_user((void *)a2, &rl, sizeof(rl));
+            if (a1 >= 16) return -EINVAL;
+            return copy_to_user((void *)a2, &proc->rlimits[a1], 16);
+        }
+
+        case __NR_setrlimit: {
+            if (a1 >= 16) return -EINVAL;
+            return copy_from_user(&proc->rlimits[a1], (const void *)a2, 16);
         }
 
         case __NR_getrandom: {
@@ -1100,18 +1518,50 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             return 0;
 
         case __NR_sched_getaffinity: {
-            uint64_t mask = 0;
+            uint64_t online_mask = 0;
             uint32_t cpus = MIN(smp_online_cpu_count(), 64U);
-            for (uint32_t c = 0; c < cpus; c++) mask |= (1ULL << c);
+            for (uint32_t c = 0; c < cpus; c++) online_mask |= (1ULL << c);
+            thread_t *tt = (a1 == 0) ? cur_t : thread_find_by_tid((tid_t)a1);
+            if (!tt) return -ESRCH;
+            uint64_t mask = tt->affinity_mask & online_mask;
+            if (mask == 0) mask = online_mask;
             size_t cp = MIN((size_t)a2, sizeof(mask));
             if (copy_to_user((void *)a3, &mask, cp) < 0) return -EFAULT;
             return (int64_t)cp;
         }
 
-        case __NR_sched_setaffinity:
-        case __NR_sched_setscheduler:
-        case __NR_sched_getscheduler:
+        case __NR_sched_setaffinity: {
+            thread_t *tt = (a1 == 0) ? cur_t : thread_find_by_tid((tid_t)a1);
+            if (!tt) return -ESRCH;
+            uint64_t mask = 0;
+            size_t cp = MIN((size_t)a2, sizeof(mask));
+            if (cp == 0 || copy_from_user(&mask, (const void *)a3, cp) < 0) return -EFAULT;
+            if (mask == 0) return -EINVAL;
+            tt->affinity_mask = mask;
             return 0;
+        }
+
+        case __NR_sched_setscheduler: {
+            process_t *tp = (a1 == 0) ? proc : process_find_by_pid((pid_t)a1);
+            if (!tp) return -ESRCH;
+            int policy = (int)a2 & 0x3FFFFFFF;
+            struct { int sched_priority; } sp = { 0 };
+            if (a3 && copy_from_user(&sp, (const void *)a3, sizeof(sp)) < 0) return -EFAULT;
+            tp->sched_policy = policy;
+            if (policy == 1 /* SCHED_FIFO */ || policy == 2 /* SCHED_RR */) {
+                uint8_t kprio = (uint8_t)MIN(MAX(sp.sched_priority / 3 + 20, 20), 31);
+                sched_set_priority(cur_t, kprio);
+            } else {
+                sched_set_priority(cur_t, SCHED_PRIO_DEFAULT);
+            }
+            return 0;
+        }
+
+        case __NR_sched_getscheduler: {
+            process_t *tp = (a1 == 0) ? proc : process_find_by_pid((pid_t)a1);
+            if (!tp) return -ESRCH;
+            return tp->sched_policy;
+        }
 
         case __NR_getcpu: {
             uint32_t cid = this_cpu_id();
@@ -1193,8 +1643,11 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
             return timerfd_create_fd(proc, (int)a1, (int)a2);
         case __NR_timerfd_settime:
             return timerfd_settime_impl(proc, (int)a1, (int)a2, (const void *)a3, (void *)a4);
+        case __NR_timerfd_gettime:
+            return timerfd_gettime_impl(proc, (int)a1, (void *)a2);
 
         case __NR_signalfd:
+            return signalfd_create_fd(proc, (int)a1, (const void *)a2, 0);
         case __NR_signalfd4:
             return signalfd_create_fd(proc, (int)a1, (const void *)a2, (uint32_t)a4);
 

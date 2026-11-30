@@ -90,9 +90,22 @@ typedef struct process {
     bool                is_driver_proc; /* Runs in Ring 3 with IOPL=3 & .sys privileges */
     bool                is_kernel_proc;
 
-    uid_t               uid, euid, suid;
-    gid_t               gid, egid, sgid;
+    uid_t               uid, euid, suid, fsuid;
+    gid_t               gid, egid, sgid, fsgid;
+    gid_t               sup_groups[32];
+    uint32_t            ngroups;
     mode_t              umask;
+    char                root_dir[256];
+    bool                dumpable;
+    int                 pdeathsig;
+    int                 child_subreaper;
+    uint32_t            personality;
+    int                 sched_policy;
+    struct { uint64_t rlim_cur, rlim_max; } rlimits[16];
+    uint64_t            itimer_interval_ns[3];
+    uint64_t            itimer_deadline_ns[3];
+    uint64_t            utime_ticks;
+    uint64_t            stime_ticks;
 
     /* File descriptor table */
     spinlock_t          fd_lock;
@@ -105,7 +118,9 @@ typedef struct process {
 
     /* Exit & wait4 synchronization */
     int                 exit_code;
+    int                 term_sig;
     volatile bool       exited;
+    volatile bool       stopped;
     ksemaphore_t        wait_child_sem;
 } process_t;
 
@@ -139,9 +154,18 @@ typedef struct thread {
     virt_addr_t             clear_child_tid;
     virt_addr_t             robust_list_head;
 
-    /* Per-thread signal mask & pending signals */
+    /* Per-thread signal mask, pending signals & alternate signal stack */
     uint64_t                sig_mask;
     uint64_t                sig_pending;
+    virt_addr_t             altstack_sp;
+    size_t                  altstack_size;
+    int                     altstack_flags;
+    uint64_t                affinity_mask;
+    uint64_t                timer_slack_ns;
+    virt_addr_t             rseq_abi_va;
+    uint32_t                rseq_len;
+    uint64_t                utime_ticks;
+    uint64_t                stime_ticks;
 
     /* Last user interrupt/syscall frame for fork/clone/signals */
     struct interrupt_frame  syscall_frame;
@@ -176,6 +200,10 @@ thread_t  *sched_current_thread(void);
 process_t *sched_current_process(void);
 process_t *process_find_by_pid(pid_t pid);
 thread_t  *thread_find_by_tid(tid_t tid);
+int        sched_kill_process(pid_t pid, int sig);
+int        sched_kill_pgrp(pid_t pgid, int sig);
+int        sched_kill_thread(pid_t tgid, tid_t tid, int sig);
+uint32_t   sched_count_processes(void);
 
 /* Context switch routine implemented in `src/arch/x86_64/switch.S` */
 void context_switch(uint64_t *old_rsp, uint64_t new_rsp);

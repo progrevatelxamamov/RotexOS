@@ -136,8 +136,15 @@ syscall_entry_asm:
     /* Store return value into frame->rax (offset 14*8 = 112) */
     movq %rax, 112(%rsp)
 
+    /* Deliver any unmasked pending Ring-3 signals (or preserve rt_sigreturn frame) */
+    movq %rsp, %rdi
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    call linux_deliver_pending_signals
+    movq %rbp, %rsp
+
     /* Use `iretq` path so even non-canonical corner cases, modified RCX/R11
-     * (`execve`, `clone`, signals), or IOPL=3 flags are restored 100% faithfully! */
+     * (`execve`, `clone`, signals, `rt_sigreturn`), or IOPL=3 flags are restored 100% faithfully! */
     jmp .Liretq_pop_frame
 
 /* ==========================================================================

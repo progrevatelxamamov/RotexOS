@@ -1154,6 +1154,218 @@ void vfs_node_build_path(vfs_node_t *node, char *buf, size_t cap) {
     buf[pos] = '\0';
 }
 
+static int resolve_dirfd_base(process_t *proc, int dirfd, const char *path,
+                              char *dirfd_buf, size_t cap, const char **out_base) {
+    const char *base = proc ? proc->cwd : "/";
+    if (path && path[0] != '/' && dirfd != AT_FDCWD) {
+        file_desc_t *dfd = proc_get_fd(proc, dirfd);
+        if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) {
+            return -ENOTDIR;
+        }
+        vfs_node_build_path(dfd->vnode, dirfd_buf, cap);
+        base = dirfd_buf;
+    }
+    *out_base = base;
+    return 0;
+}
+
+int vfs_unlink_at(process_t *proc, int dirfd, const char *path, int flags) {
+    if (!path || path[0] == '\0') return -ENOENT;
+    char dbuf[VFS_PATH_MAX];
+    const char *base = "/";
+    int rc = resolve_dirfd_base(proc, dirfd, path, dbuf, sizeof(dbuf), &base);
+    if (rc < 0) return rc;
+
+    vfs_node_t *target = NULL;
+    rc = vfs_resolve(base, path, false, &target);
+    if (rc < 0) return rc;
+    if (target == g_vfs_root) return -EBUSY;
+
+    if (flags & AT_REMOVEDIR) {
+        if (!S_ISDIR(target->mode)) return -ENOTDIR;
+        if (!list_empty(&target->children)) return -ENOTEMPTY;
+    } else {
+        if (S_ISDIR(target->mode)) return -EISDIR;
+    }
+
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(base, path, &parent, leaf);
+    if (rc < 0) return rc;
+    if (!parent || !parent->ops || !parent->ops->unlink) return -EROFS;
+    return parent->ops->unlink(parent, leaf);
+}
+
+int vfs_symlink_at(process_t *proc, const char *target, int newdirfd, const char *linkpath) {
+    if (!target || !linkpath || linkpath[0] == '\0') return -EINVAL;
+    char dbuf[VFS_PATH_MAX];
+    const char *base = "/";
+    int rc = resolve_dirfd_base(proc, newdirfd, linkpath, dbuf, sizeof(dbuf), &base);
+    if (rc < 0) return rc;
+
+    vfs_node_t *existing = NULL;
+    if (vfs_resolve(base, linkpath, false, &existing) == 0) return -EEXIST;
+
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(base, linkpath, &parent, leaf);
+    if (rc < 0) return rc;
+    if (!parent || !parent->ops || !parent->ops->symlink) return -EROFS;
+    return parent->ops->symlink(parent, leaf, target);
+}
+
+int vfs_link_at(process_t *proc, int olddirfd, const char *oldpath,
+                int newdirfd, const char *newpath, int flags) {
+    if (!oldpath || !newpath) return -EINVAL;
+    char obuf[VFS_PATH_MAX], nbuf[VFS_PATH_MAX];
+    const char *obase = "/", *nbase = "/";
+    int rc = resolve_dirfd_base(proc, olddirfd, oldpath, obuf, sizeof(obuf), &obase);
+    if (rc < 0) return rc;
+    rc = resolve_dirfd_base(proc, newdirfd, newpath, nbuf, sizeof(nbuf), &nbase);
+    if (rc < 0) return rc;
+
+    vfs_node_t *src = NULL;
+    rc = vfs_resolve(obase, oldpath, (flags & 0x400 /* AT_SYMLINK_FOLLOW */) != 0, &src);
+    if (rc < 0) return rc;
+    if (S_ISDIR(src->mode)) return -EPERM;
+
+    vfs_node_t *existing = NULL;
+    if (vfs_resolve(nbase, newpath, false, &existing) == 0) return -EEXIST;
+
+    vfs_node_t *dst_parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(nbase, newpath, &dst_parent, leaf);
+    if (rc < 0) return rc;
+    if (!dst_parent || !dst_parent->ops || !dst_parent->ops->create) return -EROFS;
+
+    vfs_node_t *dst = NULL;
+    rc = dst_parent->ops->create(dst_parent, leaf, src->mode, &dst);
+    if (rc < 0) return rc;
+
+    /* Share backing ramfs storage or copy contents across filesystems */
+    if (src->ops == &g_ramfs_ops && dst->ops == &g_ramfs_ops) {
+        dst->fs_private = src->fs_private;
+        dst->size = src->size;
+        dst->ino = src->ino;
+    } else if (src->size > 0 && src->ops && src->ops->read && dst->ops && dst->ops->write) {
+        uint8_t *tmp = kmalloc(4096);
+        if (tmp) {
+            uint64_t off = 0;
+            while (off < src->size) {
+                ssize_t r = src->ops->read(src, tmp, 4096, off, 0);
+                if (r <= 0) break;
+                dst->ops->write(dst, tmp, (size_t)r, off, 0);
+                off += (uint64_t)r;
+            }
+            kfree(tmp);
+        }
+    }
+    return 0;
+}
+
+int vfs_rename_at(process_t *proc, int olddirfd, const char *oldpath,
+                  int newdirfd, const char *newpath, unsigned int rflags) {
+    if (!oldpath || !newpath) return -EINVAL;
+    char obuf[VFS_PATH_MAX], nbuf[VFS_PATH_MAX];
+    const char *obase = "/", *nbase = "/";
+    int rc = resolve_dirfd_base(proc, olddirfd, oldpath, obuf, sizeof(obuf), &obase);
+    if (rc < 0) return rc;
+    rc = resolve_dirfd_base(proc, newdirfd, newpath, nbuf, sizeof(nbuf), &nbase);
+    if (rc < 0) return rc;
+
+    vfs_node_t *src = NULL;
+    rc = vfs_resolve(obase, oldpath, false, &src);
+    if (rc < 0) return rc;
+
+    vfs_node_t *dst_exist = NULL;
+    bool has_dst = (vfs_resolve(nbase, newpath, false, &dst_exist) == 0);
+    if (has_dst && (rflags & 1U /* RENAME_NOREPLACE */)) return -EEXIST;
+    if (!has_dst && (rflags & 2U /* RENAME_EXCHANGE */)) return -ENOENT;
+    if (src == dst_exist) return 0;
+
+    vfs_node_t *old_parent = NULL, *new_parent = NULL;
+    char old_leaf[VFS_NAME_MAX + 1], new_leaf[VFS_NAME_MAX + 1];
+    if (split_parent_and_base(obase, oldpath, &old_parent, old_leaf) < 0) return -ENOENT;
+    if (split_parent_and_base(nbase, newpath, &new_parent, new_leaf) < 0) return -ENOENT;
+
+    if (rflags & 2U /* RENAME_EXCHANGE */) {
+        char tmp_name[VFS_NAME_MAX + 1];
+        strlcpy(tmp_name, src->name, sizeof(tmp_name));
+        strlcpy(src->name, dst_exist->name, sizeof(src->name));
+        strlcpy(dst_exist->name, tmp_name, sizeof(dst_exist->name));
+        return 0;
+    }
+
+    if (has_dst && new_parent->ops && new_parent->ops->unlink) {
+        new_parent->ops->unlink(new_parent, new_leaf);
+    }
+
+    /* Fast atomic in-tree move for ramfs / tmpfs */
+    if (src->ops == &g_ramfs_ops && new_parent->ops == &g_ramfs_ops) {
+        uint64_t irq1 = spin_lock_irqsave(&old_parent->lock);
+        list_del(&src->sibling);
+        spin_unlock_irqrestore(&old_parent->lock, irq1);
+
+        strlcpy(src->name, new_leaf, sizeof(src->name));
+        src->parent = new_parent;
+
+        uint64_t irq2 = spin_lock_irqsave(&new_parent->lock);
+        list_add_tail(&src->sibling, &new_parent->children);
+        spin_unlock_irqrestore(&new_parent->lock, irq2);
+        return 0;
+    }
+
+    /* Cross-FS / block-FS fallback: copy + unlink */
+    rc = vfs_link_at(proc, olddirfd, oldpath, newdirfd, newpath, 0);
+    if (rc == 0 && old_parent->ops && old_parent->ops->unlink) {
+        old_parent->ops->unlink(old_parent, old_leaf);
+    }
+    return rc;
+}
+
+int vfs_mknod_at(process_t *proc, int dirfd, const char *path, mode_t mode, dev_t dev) {
+    if (!path) return -EINVAL;
+    char dbuf[VFS_PATH_MAX];
+    const char *base = "/";
+    int rc = resolve_dirfd_base(proc, dirfd, path, dbuf, sizeof(dbuf), &base);
+    if (rc < 0) return rc;
+
+    vfs_node_t *existing = NULL;
+    if (vfs_resolve(base, path, false, &existing) == 0) return -EEXIST;
+
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(base, path, &parent, leaf);
+    if (rc < 0) return rc;
+    if (!parent || parent->ops != &g_ramfs_ops) return -EROFS;
+
+    mode_t ftype = mode & S_IFMT;
+    if (ftype == 0) ftype = S_IFREG;
+    vfs_node_t *n = NULL;
+    rc = ramfs_create_child(parent, leaf, (mode & 07777U) | ftype, &n);
+    if (rc == 0 && n) n->rdev = dev;
+    return rc;
+}
+
+int vfs_umount_path(process_t *proc, const char *path) {
+    if (!path) return -EINVAL;
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    int rc = split_parent_and_base(proc ? proc->cwd : "/", path, &parent, leaf);
+    if (rc < 0 || !parent) return rc;
+    uint64_t irq = spin_lock_irqsave(&parent->lock);
+    vfs_node_t *child;
+    list_for_each_entry(child, &parent->children, sibling) {
+        if (strcmp(child->name, leaf) == 0 && child->mounted_root) {
+            child->mounted_root = NULL;
+            spin_unlock_irqrestore(&parent->lock, irq);
+            return 0;
+        }
+    }
+    spin_unlock_irqrestore(&parent->lock, irq);
+    return -EINVAL;
+}
+
 int vfs_open_at(process_t *proc, int dirfd, const char *path,
                 uint32_t flags, mode_t mode, file_desc_t **out_fd) {
     if (!path || !out_fd) return -EINVAL;

@@ -97,9 +97,13 @@ typedef uint64_t virt_addr_t;
 #define ENOTEMPTY       39
 #define ELOOP           40
 #define ENOMSG          42
+#define EIDRM           43
+#define ENOSTR          60
 #define ENODATA         61
 #define ETIME           62
+#define ENOSR           63
 #define EPROTO          71
+#define EBADMSG         74
 #define EOVERFLOW       75
 #define EILSEQ          84
 #define ENOTSOCK        88
@@ -125,6 +129,15 @@ typedef uint64_t virt_addr_t;
 #define EHOSTUNREACH    113
 #define EALREADY        114
 #define EINPROGRESS     115
+#define ESTALE          116
+#define EDQUOT          122
+#define ECANCELED       125
+#define ENOKEY          126
+#define EKEYEXPIRED     127
+#define EKEYREVOKED     128
+#define EKEYREJECTED    129
+#define EOWNERDEAD      130
+#define ENOTRECOVERABLE 131
 
 #define MAX_ERRNO       4095
 #define IS_ERR_VALUE(x) ((uintptr_t)(x) >= (uintptr_t)-(MAX_ERRNO))

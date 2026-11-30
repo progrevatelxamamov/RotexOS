@@ -186,10 +186,18 @@ int          proc_alloc_fd(struct process *proc, file_desc_t *fdesc, int min_fd,
 file_desc_t *proc_get_fd(struct process *proc, int fd);
 int          proc_close_fd(struct process *proc, int fd);
 
-/* Ramfs & Devfs helpers */
+/* Ramfs & Devfs & Mutating VFS helpers */
 vfs_node_t  *ramfs_create_root(void);
 vfs_node_t  *ramfs_add_file_bytes(const char *path, const void *data, size_t len, mode_t mode);
 int          vfs_mkdir_p(const char *path, mode_t mode);
+int          vfs_unlink_at(struct process *proc, int dirfd, const char *path, int flags);
+int          vfs_symlink_at(struct process *proc, const char *target, int newdirfd, const char *linkpath);
+int          vfs_link_at(struct process *proc, int olddirfd, const char *oldpath,
+                         int newdirfd, const char *newpath, int flags);
+int          vfs_rename_at(struct process *proc, int olddirfd, const char *oldpath,
+                           int newdirfd, const char *newpath, unsigned int flags);
+int          vfs_mknod_at(struct process *proc, int dirfd, const char *path, mode_t mode, dev_t dev);
+int          vfs_umount_path(struct process *proc, const char *path);
 int          devfs_register_device(const char *rel_path, mode_t mode, dev_t rdev,
                                    const struct vfs_ops *ops, void *priv);
 

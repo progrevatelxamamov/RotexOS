@@ -138,6 +138,9 @@ static thread_t *alloc_thread_base(process_t *proc, const char *name, uint8_t pr
     list_init(&t->wait_node);
     list_init(&t->proc_thread_node);
     list_init(&t->sleep_node);
+    t->altstack_flags = 2; /* SS_DISABLE */
+    t->affinity_mask = 0xFFFFFFFFFFFFFFFFULL;
+    t->timer_slack_ns = 50000ULL;
     fpu_init_state(t->fpu_state);
 
     uint64_t flags = spin_lock_irqsave(&g_proc_table_lock);
@@ -171,12 +174,31 @@ process_t *process_create(const char *name, process_t *parent, bool is_driver, b
     p->ppid = parent ? parent->pid : 0;
     p->pgid = parent ? parent->pgid : p->pid;
     p->sid  = parent ? parent->sid  : p->pid;
-    p->umask = 0022;
+    p->umask = parent ? parent->umask : 0022;
+    p->uid   = parent ? parent->uid   : 0;
+    p->euid  = parent ? parent->euid  : 0;
+    p->suid  = parent ? parent->suid  : 0;
+    p->fsuid = parent ? parent->fsuid : 0;
+    p->gid   = parent ? parent->gid   : 0;
+    p->egid  = parent ? parent->egid  : 0;
+    p->sgid  = parent ? parent->sgid  : 0;
+    p->fsgid = parent ? parent->fsgid : 0;
+    p->dumpable = true;
+    for (int r = 0; r < 16; r++) {
+        p->rlimits[r].rlim_cur = (r == 7) ? MAX_FD_PER_PROC : (8ULL * 1024 * 1024);
+        p->rlimits[r].rlim_max = (r == 7) ? MAX_FD_PER_PROC : UINT64_MAX;
+    }
+    if (parent) {
+        memcpy(p->rlimits, parent->rlimits, sizeof(p->rlimits));
+        memcpy(p->sup_groups, parent->sup_groups, sizeof(p->sup_groups));
+        p->ngroups = parent->ngroups;
+    }
     p->is_driver_proc = is_driver;
     p->is_kernel_proc = !user_space;
 
     strlcpy(p->name, name ? name : "proc", sizeof(p->name));
     strlcpy(p->cwd, parent ? parent->cwd : "/", sizeof(p->cwd));
+    strlcpy(p->root_dir, parent && parent->root_dir[0] ? parent->root_dir : "/", sizeof(p->root_dir));
 
     if (user_space) {
         p->aspace = vmm_create_address_space();
