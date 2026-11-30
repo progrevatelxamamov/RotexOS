@@ -114,6 +114,7 @@ static void idle_thread_fn(void *arg) {
 }
 
 static thread_t *alloc_thread_base(process_t *proc, const char *name, uint8_t prio) {
+    if (!proc) return NULL;
     thread_t *t = kzalloc(sizeof(thread_t));
     if (!t) return NULL;
 

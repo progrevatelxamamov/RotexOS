@@ -198,9 +198,9 @@ void kmain(void) {
 
     vfs_init();
     vdso_init();
-    subsystems_init_all(boot_fb);
 
     sched_init();
+    subsystems_init_all(boot_fb);
     smp_boot_all_aps();
 
     /* Queue high-level initialization worker thread & start 250 Hz BSP preemption timer */
