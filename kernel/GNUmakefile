@@ -98,11 +98,16 @@ override CFLAGS += \
 # Internal C preprocessor flags that should not be changed by the user.
 override CPPFLAGS := \
     -nostdinc \
+    -include include/libc_shim/ffconf.h \
+    -I include/libc_shim \
     -I include \
     -I src \
     -I limine-protocol/include \
     -I uacpi/include \
     -I flanterm/src \
+    -I lwext4/include \
+    -I lwip/src/include \
+    -I fatfs/include \
     -isystem freestanding-c-hdrs/include \
     $(CPPFLAGS) \
     -MMD \
@@ -216,7 +221,12 @@ endif
 
 # Use "find" to glob all *.c, *.S, and *.asm files in the tree and obtain the
 # object and header dependency file names.
-override SRCFILES := $(shell find -L src cc-runtime/src uacpi/source flanterm/src -type f 2>/dev/null | LC_ALL=C sort)
+override SRCFILES := $(shell find -L src cc-runtime/src uacpi/source flanterm/src lwext4/src -type f 2>/dev/null | LC_ALL=C sort) \
+                     $(shell find -L lwip/src/core -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort) \
+                     $(shell find -L lwip/src/core/ipv4 -maxdepth 1 -type f 2>/dev/null | LC_ALL=C sort) \
+                     lwip/src/netif/ethernet.c \
+                     fatfs/ff.c \
+                     fatfs/option/ffunicode.c
 override CFILES := $(filter %.c,$(SRCFILES))
 override ASFILES := $(filter %.S,$(SRCFILES))
 override NASMFILES := $(filter %.asm,$(SRCFILES))
@@ -262,7 +272,7 @@ clean:
 # Remove everything built and generated including downloaded dependencies.
 .PHONY: distclean
 distclean: clean
-	rm -rf .deps-obtained .cache compile_commands.json freestanding-c-hdrs cc-runtime limine-protocol
+	rm -rf .deps-obtained .cache compile_commands.json freestanding-c-hdrs cc-runtime limine-protocol uacpi flanterm lwext4 lwip fatfs libpayload-usb
 
 # Install the final built executable to its final on-root location.
 .PHONY: install

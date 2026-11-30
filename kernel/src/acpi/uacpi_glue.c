@@ -286,7 +286,10 @@ void uacpi_kernel_log(uacpi_log_level lvl, const uacpi_char *msg) {
     else if (lvl == UACPI_LOG_WARN) kl = KLOG_WARN;
     else if (lvl >= UACPI_LOG_TRACE) return;
 
-    /* Trim trailing newline because `klog` appends one */
+    /* Suppress noisy firmware Notify(..., no listeners) warnings if any slip before root handler */
+    if (strstr(msg, "ignoring firmware Notify") != NULL) {
+        return;
+    }
     char clean[256];
     strlcpy(clean, msg, sizeof(clean));
     size_t l = strlen(clean);
@@ -533,21 +536,38 @@ uacpi_status uacpi_kernel_uninstall_interrupt_handler(
     return UACPI_STATUS_OK;
 }
 
+#define UACPI_WORK_RING_SIZE 64
 struct uacpi_work_obj {
     uacpi_work_handler handler;
     uacpi_handle       ctx;
 };
 
-static volatile uint32_t g_uacpi_inflight_work = 0;
+static struct uacpi_work_obj g_uacpi_work_ring[UACPI_WORK_RING_SIZE];
+static size_t                g_uacpi_wq_head = 0;
+static size_t                g_uacpi_wq_tail = 0;
+static spinlock_t            g_uacpi_wq_lock = SPINLOCK_INIT;
+static ksemaphore_t          g_uacpi_wq_sem;
+static bool                  g_uacpi_wq_started = false;
+static volatile uint32_t     g_uacpi_inflight_work = 0;
 
-static void uacpi_work_runner(void *arg) {
-    struct uacpi_work_obj *item = arg;
-    uacpi_work_handler fn = item->handler;
-    uacpi_handle ctx = item->ctx;
-    if (fn) {
-        fn(ctx);
+static void uacpi_wq_daemon(void *arg) {
+    (void)arg;
+    for (;;) {
+        ksem_wait(&g_uacpi_wq_sem);
+        uint64_t irq = spin_lock_irqsave(&g_uacpi_wq_lock);
+        if (g_uacpi_wq_head == g_uacpi_wq_tail) {
+            spin_unlock_irqrestore(&g_uacpi_wq_lock, irq);
+            continue;
+        }
+        struct uacpi_work_obj job = g_uacpi_work_ring[g_uacpi_wq_tail];
+        g_uacpi_wq_tail = (g_uacpi_wq_tail + 1) % UACPI_WORK_RING_SIZE;
+        spin_unlock_irqrestore(&g_uacpi_wq_lock, irq);
+
+        if (job.handler) {
+            job.handler(job.ctx);
+        }
+        __atomic_sub_fetch(&g_uacpi_inflight_work, 1, __ATOMIC_SEQ_CST);
     }
-    __atomic_sub_fetch(&g_uacpi_inflight_work, 1, __ATOMIC_SEQ_CST);
 }
 
 uacpi_handle uacpi_kernel_create_work_item(void) {
@@ -563,18 +583,29 @@ void uacpi_kernel_schedule_work(
     uacpi_handle ctx)
 {
     (void)type;
-    struct uacpi_work_obj *item = work_item;
-    if (!item) return;
-    item->handler = handler;
-    item->ctx = ctx;
+    (void)work_item;
 
-    __atomic_add_fetch(&g_uacpi_inflight_work, 1, __ATOMIC_SEQ_CST);
-    thread_t *wt = kthread_create("acpi_work", uacpi_work_runner, item, SCHED_PRIO_DRIVER);
-    if (wt) {
-        sched_enqueue(wt);
-    } else {
-        __atomic_sub_fetch(&g_uacpi_inflight_work, 1, __ATOMIC_SEQ_CST);
+    uint64_t irq = spin_lock_irqsave(&g_uacpi_wq_lock);
+    if (!g_uacpi_wq_started) {
+        g_uacpi_wq_started = true;
+        ksem_init(&g_uacpi_wq_sem, 0);
+        spin_unlock_irqrestore(&g_uacpi_wq_lock, irq);
+        thread_t *wt = kthread_create("uacpi_wq", uacpi_wq_daemon, NULL, SCHED_PRIO_DRIVER);
+        if (wt) sched_enqueue(wt);
+        irq = spin_lock_irqsave(&g_uacpi_wq_lock);
     }
+
+    size_t next = (g_uacpi_wq_head + 1) % UACPI_WORK_RING_SIZE;
+    if (next != g_uacpi_wq_tail) {
+        g_uacpi_work_ring[g_uacpi_wq_head].handler = handler;
+        g_uacpi_work_ring[g_uacpi_wq_head].ctx     = ctx;
+        g_uacpi_wq_head = next;
+        __atomic_add_fetch(&g_uacpi_inflight_work, 1, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&g_uacpi_wq_lock, irq);
+        ksem_signal(&g_uacpi_wq_sem);
+        return;
+    }
+    spin_unlock_irqrestore(&g_uacpi_wq_lock, irq);
 }
 
 uacpi_status uacpi_kernel_wait_for_work_completion(void) {

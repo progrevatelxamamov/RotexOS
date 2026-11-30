@@ -6,5 +6,9 @@
 /limine-protocol
 /uacpi
 /flanterm
+/lwext4
+/lwip
+/fatfs
+/libpayload-usb
 /bin
 /obj

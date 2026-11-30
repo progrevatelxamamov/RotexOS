@@ -4,7 +4,7 @@ CC      ?= cc
 CFLAGS  := -O2 -pipe -Wall -Wextra -std=gnu11 -ffreestanding -fno-stack-protector \
            -fno-stack-check -fPIC -m64 -march=x86-64 -mno-red-zone -nostdlib -nostdinc \
            -isystem ../kernel/freestanding-c-hdrs/include -I include
-LDFLAGS := -nostdlib -pie -Wl,--build-id=none -Wl,-z,max-page-size=0x1000 \
+LDFLAGS := -nostdlib -pie -Wl,-Bsymbolic -Wl,--build-id=none -Wl,-z,max-page-size=0x1000 \
            -Wl,-z,noexecstack -Wl,-T,sys_driver.lds
 
 BIN_DIR := bin
@@ -54,8 +54,42 @@ $(BIN_DIR)/gop_drm.sys: video/gop_drm/gop_drm_sys.c include/rotex_drv_sdk.h sys_
 $(BIN_DIR)/virtio_gpu.sys: video/virtio_gpu/virtio_gpu_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
 
-$(BIN_DIR)/xhci.sys: usb/xhci/xhci_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+LP_USB_DIR := ../kernel/libpayload-usb
+LP_USB_SRCS := \
+    $(LP_USB_DIR)/drivers/usb/usbinit.c \
+    $(LP_USB_DIR)/drivers/usb/usb.c \
+    $(LP_USB_DIR)/drivers/usb/usb_dev.c \
+    $(LP_USB_DIR)/drivers/usb/quirks.c \
+    $(LP_USB_DIR)/drivers/usb/generic_hub.c \
+    $(LP_USB_DIR)/drivers/usb/usbhub.c \
+    $(LP_USB_DIR)/drivers/usb/usbhid.c \
+    $(LP_USB_DIR)/drivers/usb/usbmsc.c \
+    $(LP_USB_DIR)/drivers/usb/xhci.c \
+    $(LP_USB_DIR)/drivers/usb/xhci_commands.c \
+    $(LP_USB_DIR)/drivers/usb/xhci_debug.c \
+    $(LP_USB_DIR)/drivers/usb/xhci_devconf.c \
+    $(LP_USB_DIR)/drivers/usb/xhci_events.c \
+    $(LP_USB_DIR)/drivers/usb/xhci_rh.c \
+    $(LP_USB_DIR)/drivers/usb/ehci.c \
+    $(LP_USB_DIR)/drivers/usb/ehci_rh.c \
+    $(LP_USB_DIR)/drivers/usb/ohci.c \
+    $(LP_USB_DIR)/drivers/usb/ohci_rh.c \
+    $(LP_USB_DIR)/drivers/usb/uhci.c \
+    $(LP_USB_DIR)/drivers/usb/uhci_rh.c
+
+LP_USB_CFLAGS := -O2 -pipe -Wall -Wno-address-of-packed-member -std=gnu11 \
+    -ffreestanding -fno-stack-protector -fno-stack-check -fPIC -m64 -march=x86-64 \
+    -mno-red-zone -nostdlib -nostdinc \
+    -include usb/lp_shim/libpayload-config.h \
+    -include $(LP_USB_DIR)/commonlib/bsd/include/commonlib/bsd/compiler.h \
+    -I usb/lp_shim \
+    -I $(LP_USB_DIR)/include \
+    -I $(LP_USB_DIR)/include/x86 \
+    -I $(LP_USB_DIR)/commonlib/bsd/include \
+    -I $(LP_USB_DIR)/drivers/usb
+
+$(BIN_DIR)/xhci.sys: usb/xhci/xhci_sys.c $(LP_USB_SRCS) usb/lp_shim/libpayload-config.h usb/lp_shim/arch/virtual.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(LP_USB_CFLAGS) usb/xhci/xhci_sys.c $(LP_USB_SRCS) $(LDFLAGS) -o $@
 
 $(BIN_DIR)/ehci.sys: usb/ehci/ehci_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@

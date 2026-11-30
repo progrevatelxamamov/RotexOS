@@ -192,9 +192,10 @@ int          vfs_mkdir_p(const char *path, mode_t mode);
 int          devfs_register_device(const char *rel_path, mode_t mode, dev_t rdev,
                                    const struct vfs_ops *ops, void *priv);
 
-/* Block-backed Ext2/Ext4 root mount (for booting directly off an Arch Linux disk!) */
+/* Block-backed Ext2/Ext3/Ext4 (`lwext4`) & FAT32/exFAT (`fatfs`) mounts */
 struct block_device;
 int          ext4_try_mount(struct block_device *bdev, const char *mount_path);
+int          fat_try_mount(struct block_device *bdev, const char *mount_path);
 
 /* Procfs & Sysfs initialization */
 void         procfs_init(void);
