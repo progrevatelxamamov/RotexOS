@@ -135,7 +135,14 @@ static void kernel_late_init_thread(void *arg) {
     };
 
     for (int i = 0; init_candidates[i] != NULL; i++) {
-        char *init_argv[] = { (char *)init_candidates[i], NULL };
+        bool is_bash = (strstr(init_candidates[i], "bash") != NULL);
+        char *init_argv[] = {
+            (char *)init_candidates[i],
+            is_bash ? "--rcfile" : NULL,
+            is_bash ? "/etc/bash.bashrc" : NULL,
+            is_bash ? "-i" : NULL,
+            NULL
+        };
         virt_addr_t rip = 0, rsp = 0;
         if (elf_load_executable(init_proc, init_candidates[i], init_argv, init_envp, &rip, &rsp) == 0) {
             thread_t *t = uthread_create(init_proc, "init", rip, rsp, SCHED_PRIO_COMPOSITOR);

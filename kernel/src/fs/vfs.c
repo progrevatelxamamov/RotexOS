@@ -497,15 +497,115 @@ static ssize_t dev_urandom_read(vfs_node_t *n, void *b, size_t l, uint64_t o, ui
     return (ssize_t)l;
 }
 
-/* Console / TTY ring buffer fed by PS/2 & USB HID keyboard drivers + COM1 RX */
+/* Console / TTY ring buffer with POSIX `termios` line discipline (`ICANON` + `ECHO`)
+ * so `bash`, `busybox ash/sh`, and raw programs (`init`, editors, Wayland) all work! */
 #define TTY_RX_BUF_SIZE 4096
 static char         g_tty_rx_buf[TTY_RX_BUF_SIZE];
 static size_t       g_tty_rx_head = 0;
 static size_t       g_tty_rx_tail = 0;
+static char         g_tty_canon_line[1024];
+static size_t       g_tty_canon_len = 0;
 static spinlock_t   g_tty_lock = SPINLOCK_INIT;
 static ksemaphore_t g_tty_sem;
+static pid_t        g_tty_fg_pgrp = 1;
+
+struct linux_termios {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t  c_line;
+    uint8_t  c_cc[19];
+};
+
+static struct linux_termios g_tty_termios = {
+    .c_iflag = 0x0500U, /* ICRNL | IXON */
+    .c_oflag = 0x0005U, /* OPOST | ONLCR */
+    .c_cflag = 0x00BFU, /* CS8 | CREAD | B38400 */
+    .c_lflag = 0x8A3BU, /* ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN | ECHOCTL | ECHOKE */
+    .c_line  = 0,
+    .c_cc    = { 3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0 }
+};
 
 void tty_console_push_char(char c) {
+    uint8_t uc = (uint8_t)c;
+    /* Reject NUL and floating-bus `0xFF` (`■` in CP437!) */
+    if (uc == 0x00 || uc == 0xFF) return;
+
+    bool icrnl  = (g_tty_termios.c_iflag & 0x0100U) != 0;
+    bool icanon = (g_tty_termios.c_lflag & 0x0002U) != 0;
+    bool echo   = (g_tty_termios.c_lflag & 0x0008U) != 0;
+
+    if (c == '\r' && icrnl) c = '\n';
+
+    if (icanon) {
+        if (uc == 0x08 || uc == 0x7F) {
+            uint64_t irq = spin_lock_irqsave(&g_tty_lock);
+            if (g_tty_canon_len > 0) {
+                g_tty_canon_len--;
+                spin_unlock_irqrestore(&g_tty_lock, irq);
+                if (echo) klog_write_raw("\b \b", 3);
+            } else {
+                spin_unlock_irqrestore(&g_tty_lock, irq);
+            }
+            return;
+        }
+        if (uc == 0x15) { /* Ctrl+U: kill line */
+            uint64_t irq = spin_lock_irqsave(&g_tty_lock);
+            size_t n_erase = g_tty_canon_len;
+            g_tty_canon_len = 0;
+            spin_unlock_irqrestore(&g_tty_lock, irq);
+            if (echo) {
+                while (n_erase-- > 0) klog_write_raw("\b \b", 3);
+            }
+            return;
+        }
+        if (uc == 0x04) { /* Ctrl+D: EOF */
+            uint64_t irq = spin_lock_irqsave(&g_tty_lock);
+            for (size_t i = 0; i < g_tty_canon_len; i++) {
+                size_t next = (g_tty_rx_head + 1) % TTY_RX_BUF_SIZE;
+                if (next != g_tty_rx_tail) {
+                    g_tty_rx_buf[g_tty_rx_head] = g_tty_canon_line[i];
+                    g_tty_rx_head = next;
+                }
+            }
+            g_tty_canon_len = 0;
+            spin_unlock_irqrestore(&g_tty_lock, irq);
+            ksem_signal(&g_tty_sem);
+            return;
+        }
+
+        if (echo) {
+            if (c == '\n') klog_write_raw("\n", 1);
+            else if ((uint8_t)c >= 0x20 || c == '\t') klog_write_raw(&c, 1);
+        }
+
+        uint64_t irq = spin_lock_irqsave(&g_tty_lock);
+        if (g_tty_canon_len + 1 < sizeof(g_tty_canon_line)) {
+            g_tty_canon_line[g_tty_canon_len++] = c;
+        }
+        if (c == '\n' || g_tty_canon_len + 1 >= sizeof(g_tty_canon_line)) {
+            for (size_t i = 0; i < g_tty_canon_len; i++) {
+                size_t next = (g_tty_rx_head + 1) % TTY_RX_BUF_SIZE;
+                if (next != g_tty_rx_tail) {
+                    g_tty_rx_buf[g_tty_rx_head] = g_tty_canon_line[i];
+                    g_tty_rx_head = next;
+                }
+            }
+            g_tty_canon_len = 0;
+            spin_unlock_irqrestore(&g_tty_lock, irq);
+            ksem_signal(&g_tty_sem);
+            return;
+        }
+        spin_unlock_irqrestore(&g_tty_lock, irq);
+        return;
+    }
+
+    /* Raw / non-canonical mode (e.g. bash readline, vim, Wayland) */
+    if (echo) {
+        if (c == '\n') klog_write_raw("\n", 1);
+        else if ((uint8_t)c >= 0x20) klog_write_raw(&c, 1);
+    }
     uint64_t irq = spin_lock_irqsave(&g_tty_lock);
     size_t next = (g_tty_rx_head + 1) % TTY_RX_BUF_SIZE;
     if (next != g_tty_rx_tail) {
@@ -525,11 +625,16 @@ static ssize_t dev_tty_read(vfs_node_t *n, void *buf, size_t len, uint64_t o, ui
     size_t count = 0;
 
     while (count < len) {
-        /* Poll COM1 RX opportunistically so headless QEMU serial input works seamlessly */
-        if (inb(0x3F8 + 5) & 0x01) {
-            char sc = (char)inb(0x3F8);
-            if (sc == '\r') sc = '\n';
-            tty_console_push_char(sc);
+        /* Poll COM1 RX ONLY when `klog_has_serial()` confirmed a real 16550A UART exists!
+         * Without this check, laptops like ASUS TUF Gaming F17 read `0xFF` (`■`) on 0x3F8! */
+        if (klog_has_serial()) {
+            uint8_t lsr = inb(0x3F8 + 5);
+            if (lsr != 0xFF && (lsr & 0x01U)) {
+                uint8_t sc = inb(0x3F8);
+                if (sc != 0x00 && sc != 0xFF) {
+                    tty_console_push_char((char)sc);
+                }
+            }
         }
 
         uint64_t irq = spin_lock_irqsave(&g_tty_lock);
@@ -537,6 +642,7 @@ static ssize_t dev_tty_read(vfs_node_t *n, void *buf, size_t len, uint64_t o, ui
             char c = g_tty_rx_buf[g_tty_rx_tail];
             g_tty_rx_tail = (g_tty_rx_tail + 1) % TTY_RX_BUF_SIZE;
             spin_unlock_irqrestore(&g_tty_lock, irq);
+            if ((uint8_t)c == 0xFF) continue;
             dst[count++] = c;
             if (c == '\n') break;
             continue;
@@ -558,17 +664,50 @@ static ssize_t dev_tty_write(vfs_node_t *n, const void *buf, size_t len, uint64_
 
 static int dev_tty_ioctl(vfs_node_t *n, unsigned long req, unsigned long arg) {
     (void)n;
-    /* Linux TCGETS (0x5401), TCSETS (0x5402..0x5404), TIOCGWINSZ (0x5413), TIOCGPGRP (0x540F) */
     if (req == 0x5413 && arg) { /* TIOCGWINSZ */
         struct { uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel; } wsz = { 36, 120, 1280, 800 };
         return copy_to_user((void *)arg, &wsz, sizeof(wsz));
     }
-    if (req == 0x5401 && arg) { /* TCGETS */
-        uint8_t termios_stub[60];
-        memset(termios_stub, 0, sizeof(termios_stub));
-        return copy_to_user((void *)arg, termios_stub, 36);
+    if (req == 0x5414) { /* TIOCSWINSZ */
+        return 0;
     }
-    if (req == 0x5402 || req == 0x5403 || req == 0x5404 || req == 0x540F || req == 0x5410) {
+    if (req == 0x5401 && arg) { /* TCGETS */
+        return copy_to_user((void *)arg, &g_tty_termios, sizeof(g_tty_termios));
+    }
+    if ((req == 0x5402 || req == 0x5403 || req == 0x5404) && arg) { /* TCSETS / TCSETSW / TCSETSF */
+        struct linux_termios nt;
+        if (copy_from_user(&nt, (const void *)arg, sizeof(nt)) < 0) return -EFAULT;
+        uint64_t irq = spin_lock_irqsave(&g_tty_lock);
+        bool was_canon = (g_tty_termios.c_lflag & 0x0002U) != 0;
+        bool now_canon = (nt.c_lflag & 0x0002U) != 0;
+        if (was_canon && !now_canon && g_tty_canon_len > 0) {
+            for (size_t i = 0; i < g_tty_canon_len; i++) {
+                size_t next = (g_tty_rx_head + 1) % TTY_RX_BUF_SIZE;
+                if (next != g_tty_rx_tail) {
+                    g_tty_rx_buf[g_tty_rx_head] = g_tty_canon_line[i];
+                    g_tty_rx_head = next;
+                }
+            }
+            g_tty_canon_len = 0;
+        }
+        g_tty_termios = nt;
+        spin_unlock_irqrestore(&g_tty_lock, irq);
+        return 0;
+    }
+    if (req == 0x540F && arg) { /* TIOCGPGRP */
+        int pg = (int)g_tty_fg_pgrp;
+        return copy_to_user((void *)arg, &pg, sizeof(pg));
+    }
+    if (req == 0x5410 && arg) { /* TIOCSPGRP */
+        int pg = 1;
+        if (copy_from_user(&pg, (const void *)arg, sizeof(pg)) == 0) g_tty_fg_pgrp = pg;
+        return 0;
+    }
+    if (req == 0x540E || req == 0x5422) { /* TIOCSCTTY / TIOCGSID */
+        if (req == 0x5422 && arg) {
+            int sid = 1;
+            return copy_to_user((void *)arg, &sid, sizeof(sid));
+        }
         return 0;
     }
     return -ENOTTY;
@@ -750,16 +889,44 @@ vfs_node_t *vfs_root(void) {
     return g_vfs_root;
 }
 
+void vfs_node_build_path(vfs_node_t *node, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (!node || node == g_vfs_root || node->parent == node || node->name[0] == '\0') {
+        strlcpy(buf, "/", cap);
+        return;
+    }
+    const char *segs[32];
+    int n = 0;
+    vfs_node_t *cur = node;
+    while (cur && cur != g_vfs_root && cur->parent != cur && cur->name[0] != '\0' && n < 32) {
+        segs[n++] = cur->name;
+        cur = cur->parent;
+    }
+    size_t pos = 0;
+    for (int i = n - 1; i >= 0 && pos + 2 < cap; i--) {
+        buf[pos++] = '/';
+        size_t sl = strlen(segs[i]);
+        if (pos + sl >= cap) sl = cap - pos - 1;
+        memcpy(buf + pos, segs[i], sl);
+        pos += sl;
+    }
+    if (pos == 0) buf[pos++] = '/';
+    buf[pos] = '\0';
+}
+
 int vfs_open_at(process_t *proc, int dirfd, const char *path,
                 uint32_t flags, mode_t mode, file_desc_t **out_fd) {
     if (!path || !out_fd) return -EINVAL;
 
+    char dirfd_path[VFS_PATH_MAX];
     const char *base_cwd = proc ? proc->cwd : "/";
     if (path[0] != '/' && dirfd != AT_FDCWD) {
         file_desc_t *dfd = proc_get_fd(proc, dirfd);
         if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) {
             return -ENOTDIR;
         }
+        vfs_node_build_path(dfd->vnode, dirfd_path, sizeof(dirfd_path));
+        base_cwd = dirfd_path;
     }
 
     vfs_node_t *node = NULL;
@@ -979,10 +1146,15 @@ int ustar_extract_to_vfs(const void *archive, size_t size) {
         if (h->typeflag == '5') {
             vfs_mkdir_p(full, mode ? mode : 0755);
         } else if (h->typeflag == '2') {
+            char linkbuf[104];
+            size_t lln = 0;
+            while (lln < sizeof(h->linkname) && h->linkname[lln]) lln++;
+            memcpy(linkbuf, h->linkname, lln);
+            linkbuf[lln] = '\0';
             vfs_node_t *parent = NULL;
             char base[VFS_NAME_MAX + 1];
             if (split_parent_and_base("/", full, &parent, base) == 0 && parent && parent->ops->symlink) {
-                parent->ops->symlink(parent, base, h->linkname);
+                parent->ops->symlink(parent, base, linkbuf);
             }
         } else if (h->typeflag == '0' || h->typeflag == '\0') {
             if (off + 512 + fsz <= size) {

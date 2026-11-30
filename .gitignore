@@ -5,6 +5,7 @@
 /iso_root
 /drivers/bin
 /user/init/bin
+/initramfs.tar
 *.iso
 *.hdd
 *.img

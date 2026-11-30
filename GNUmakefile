@@ -3,7 +3,7 @@
 .SUFFIXES:
 .DELETE_ON_ERROR:
 
-QEMUFLAGS := -m 2G -smp 4 -serial stdio -device intel-hda -device hda-duplex -netdev user,id=n0 -device e1000,netdev=n0
+QEMUFLAGS := -m 2G -smp 4 -serial stdio -device qemu-xhci,id=xhci0 -device usb-kbd,bus=xhci0.0 -device intel-hda -device hda-duplex -netdev user,id=n0 -device e1000,netdev=n0
 
 override QEMU_MACHINE_FLAGS := -M q35
 override QEMU_UEFI_FLAGS := \
@@ -148,7 +148,7 @@ clean:
 	$(MAKE) -C kernel clean
 	$(MAKE) -C drivers clean
 	$(MAKE) -C user/init clean
-	rm -rf iso_root $(IMAGE_NAME).iso $(IMAGE_NAME).hdd
+	rm -rf iso_root $(IMAGE_NAME).iso $(IMAGE_NAME).hdd initramfs.tar
 
 .PHONY: distclean
 distclean: clean
