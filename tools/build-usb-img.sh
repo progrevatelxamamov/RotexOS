@@ -21,7 +21,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 OUTPUT_IMG="${1:-rotexos-usb.img}"
-USB_SIZE_MB="${USB_SIZE_MB:-64}"
+USB_SIZE_MB="${2:-${USB_SIZE_MB:-64}}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 echo "==> [1/4] Building RotexOS kernel, 19 Ring-3 .sys drivers, and PID 1 init..."
