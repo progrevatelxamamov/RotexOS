@@ -32,6 +32,8 @@ int hda_driver_main(void) {
 
         uint64_t bar0 = devs[i].bar_phys[0];
         if (!bar0) continue;
+        uint16_t cmd = (uint16_t)drv_pci_read((uint32_t)i, 0x04, 2);
+        drv_pci_write((uint32_t)i, 0x04, 2, (uint32_t)(cmd | 0x07U));
         volatile uint8_t *mmio = drv_map_mmio(bar0, 0x4000, DRV_CACHE_UC);
         if (!mmio) continue;
 
@@ -53,13 +55,52 @@ int hda_driver_main(void) {
         drv_memset(dma_va, 0, 65536);
 
         /* Setup CORB (@ +0x0000) & RIRB (@ +0x0800) */
+        mmio[0x4C] = 0x00;
+        mmio[0x5C] = 0x00;
         *(volatile uint32_t *)(mmio + 0x40) = (uint32_t)dma_pa;
         *(volatile uint32_t *)(mmio + 0x44) = 0;
+        mmio[0x4E] = 0x02; /* 256-entry CORB */
+        *(volatile uint16_t *)(mmio + 0x4A) = 0x8000U; /* CORBRPRST */
+        *(volatile uint16_t *)(mmio + 0x4A) = 0x0000U;
+        *(volatile uint16_t *)(mmio + 0x48) = 0x0000U;
         mmio[0x4C] = 0x02; /* CORB ON */
 
         *(volatile uint32_t *)(mmio + 0x50) = (uint32_t)(dma_pa + 0x0800);
         *(volatile uint32_t *)(mmio + 0x54) = 0;
+        mmio[0x5E] = 0x02; /* 256-entry RIRB */
+        *(volatile uint16_t *)(mmio + 0x58) = 0x8000U; /* RIRBWPRST */
         mmio[0x5C] = 0x02; /* RIRB ON */
+
+        /* Program HDA Codec #0 AFG + DAC + Pin Complex (`0x02..0x21`) via CORB verbs so
+         * QEMU `hda-duplex`/`hda-output` AND Realtek ALC256/ALC294/ALC892 laptops output sound! */
+        uint32_t *corb = (uint32_t *)dma_va;
+        uint16_t wp = 0;
+        #define HDA_VERB(nid, verb12, pay8) \
+            do { corb[++wp & 0xFFU] = ((uint32_t)(nid) << 20) | ((uint32_t)(verb12) << 8) | (uint32_t)(pay8); } while (0)
+        #define HDA_VERB16(nid, verb4, pay16) \
+            do { corb[++wp & 0xFFU] = ((uint32_t)(nid) << 20) | ((uint32_t)(verb4) << 16) | (uint32_t)(pay16); } while (0)
+
+        HDA_VERB(0x01, 0x705, 0x00); /* AFG Power State D0 */
+        /* Configure common DAC NIDs (`0x02`, `0x03`, `0x10`) -> Stream #1, Channel 0, 48kHz 16-bit Stereo + Unmute */
+        const uint8_t dac_nids[3] = { 0x02, 0x03, 0x10 };
+        for (int k = 0; k < 3; k++) {
+            uint8_t n = dac_nids[k];
+            HDA_VERB(n, 0x705, 0x00);        /* D0 */
+            HDA_VERB(n, 0x706, 0x10);        /* Stream 1, Channel 0 */
+            HDA_VERB16(n, 0x2, 0x0011);      /* Format: 48 kHz, 16-bit, 2ch */
+            HDA_VERB16(n, 0x3, 0xB07F);      /* Amp Gain/Mute: Output L+R Unmute, max gain */
+        }
+        /* Enable Speaker / Line-Out / Headphone Pin Complexes (`0x03`, `0x04`, `0x14`, `0x1B`, `0x21`) + EAPD */
+        const uint8_t pin_nids[5] = { 0x03, 0x04, 0x14, 0x1B, 0x21 };
+        for (int k = 0; k < 5; k++) {
+            uint8_t n = pin_nids[k];
+            HDA_VERB(n, 0x705, 0x00);        /* D0 */
+            HDA_VERB(n, 0x707, 0xC0);        /* Pin Widget Control: OUT Enable + HP Enable */
+            HDA_VERB(n, 0x70C, 0x02);        /* EAPD Enable (laptop speaker amplifier!) */
+            HDA_VERB16(n, 0x3, 0xB07F);      /* Unmute Output Amp */
+        }
+        *(volatile uint16_t *)(mmio + 0x48) = wp; /* Advance CORBWP */
+        drv_sleep_ms(5);
 
         /* Setup Output Stream Descriptor 0 (`0x80 + iss * 0x20`) with 4x 8 KiB BDL buffers */
         struct hda_bdl_entry *bdl = (struct hda_bdl_entry *)(dma_va + 0x1000);

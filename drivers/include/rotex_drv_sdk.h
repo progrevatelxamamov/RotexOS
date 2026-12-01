@@ -39,6 +39,51 @@
 #define SUBSYS_AUDIO                5
 #define SUBSYS_INPUT                6
 #define SUBSYS_CHAR                 7
+#define SUBSYS_USB_IPC              8
+
+#define USB_IPC_SLOTS               8
+#define USB_IPC_OP_CONTROL          1
+#define USB_IPC_OP_BULK_IN          2
+#define USB_IPC_OP_BULK_OUT         3
+
+struct usb_cauldron_dev_entry {
+    uint8_t  present;
+    uint8_t  claimed;
+    uint8_t  speed;
+    uint8_t  dev_class;
+    uint8_t  dev_subclass;
+    uint8_t  dev_protocol;
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint16_t bcd_device;
+    uint8_t  num_endpoints;
+    uint8_t  ep_addr[12];
+    uint8_t  ep_type[12];
+    uint16_t ep_mps[12];
+};
+
+struct usb_cauldron_urb {
+    volatile uint32_t status;
+    uint32_t          slot_idx;
+    uint32_t          op;
+    uint8_t           ep_addr;
+    uint8_t           bmRequestType;
+    uint8_t           bRequest;
+    uint8_t           reserved;
+    uint16_t          wValue;
+    uint16_t          wIndex;
+    uint32_t          length;
+    int32_t           actual_or_rc;
+    uint32_t          timeout_us;
+    uint64_t          data_va;
+};
+
+struct usb_cauldron_broker {
+    uint32_t                      magic;
+    volatile uint32_t             dev_count;
+    struct usb_cauldron_dev_entry devs[USB_IPC_SLOTS];
+    struct usb_cauldron_urb       urb;
+};
 
 /* Cache modes for `drv_map_mmio` */
 #define DRV_CACHE_WB                0
@@ -212,6 +257,10 @@ static inline uint32_t drv_pci_read(uint32_t pci_idx, uint16_t off, uint8_t widt
 
 static inline void drv_pci_write(uint32_t pci_idx, uint16_t off, uint8_t width, uint32_t val) {
     drv_syscall5(SYS_ROTEX_PCI_CFG_RW, pci_idx, off, width, 1, val);
+}
+
+static inline void drv_pci_enable_busmaster(uint16_t bdf) {
+    (void)bdf;
 }
 
 static inline void *drv_map_mmio(uint64_t phys, size_t size, int cache_mode) {

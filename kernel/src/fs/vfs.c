@@ -729,6 +729,242 @@ static const struct vfs_ops g_dev_urandom_ops = { .read = dev_urandom_read, .wri
 static const struct vfs_ops g_dev_tty_ops     = { .read = dev_tty_read,     .write = dev_tty_write,  .ioctl = dev_tty_ioctl, .poll = dev_tty_poll };
 
 /* ==========================================================================
+ * Pseudo-Terminal Subsystem (`/dev/ptmx` + `/dev/pts/0..15`)
+ * Enables `tmux`, `screen`, `mc`, `sshd`, and Wayland terminal emulators!
+ * ========================================================================== */
+
+#define MAX_PTY_PAIRS 16
+#define PTY_RING_CAP  8192
+
+struct pty_pair {
+    bool                 allocated;
+    bool                 locked;
+    int                  index;
+    spinlock_t           lock;
+    struct linux_termios termios;
+    uint16_t             ws_row, ws_col, ws_xpixel, ws_ypixel;
+    pid_t                fg_pgrp;
+
+    /* Master -> Slave (`m2s`, keyboard input into terminal shell) */
+    uint8_t              m2s_buf[PTY_RING_CAP];
+    size_t               m2s_head, m2s_tail, m2s_used;
+    ksemaphore_t         m2s_sem;
+
+    /* Slave -> Master (`s2m`, terminal output rendered by emulator) */
+    uint8_t              s2m_buf[PTY_RING_CAP];
+    size_t               s2m_head, s2m_tail, s2m_used;
+    ksemaphore_t         s2m_sem;
+
+    volatile uint32_t    master_open;
+};
+
+static struct pty_pair g_ptys[MAX_PTY_PAIRS];
+
+static void pty_ring_push(uint8_t *ring, size_t *head, size_t *used, uint8_t b) {
+    if (*used < PTY_RING_CAP) {
+        ring[*head] = b;
+        *head = (*head + 1) % PTY_RING_CAP;
+        (*used)++;
+    }
+}
+
+static ssize_t pty_master_read(vfs_node_t *n, void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    uint8_t *dst = buf;
+    size_t got = 0;
+    for (;;) {
+        uint64_t irq = spin_lock_irqsave(&p->lock);
+        while (got < len && p->s2m_used > 0) {
+            dst[got++] = p->s2m_buf[p->s2m_tail];
+            p->s2m_tail = (p->s2m_tail + 1) % PTY_RING_CAP;
+            p->s2m_used--;
+        }
+        spin_unlock_irqrestore(&p->lock, irq);
+        if (got > 0) return (ssize_t)got;
+        if (flags & O_NONBLOCK) return -EAGAIN;
+        ksem_wait_timeout(&p->s2m_sem, 25);
+    }
+}
+
+static ssize_t pty_master_write(vfs_node_t *n, const void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o; (void)flags;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    const uint8_t *src = buf;
+    bool icrnl = (p->termios.c_iflag & 0x0100U) != 0;
+    bool echo  = (p->termios.c_lflag & 0x0008U) != 0;
+
+    uint64_t irq = spin_lock_irqsave(&p->lock);
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = src[i];
+        if (c == '\r' && icrnl) c = '\n';
+        pty_ring_push(p->m2s_buf, &p->m2s_head, &p->m2s_used, c);
+        if (echo) {
+            if (c == '\n') pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, '\r');
+            pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, c);
+        }
+    }
+    spin_unlock_irqrestore(&p->lock, irq);
+    ksem_signal(&p->m2s_sem);
+    if (echo) ksem_signal(&p->s2m_sem);
+    return (ssize_t)len;
+}
+
+static ssize_t pty_slave_read(vfs_node_t *n, void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    uint8_t *dst = buf;
+    size_t got = 0;
+    for (;;) {
+        uint64_t irq = spin_lock_irqsave(&p->lock);
+        while (got < len && p->m2s_used > 0) {
+            uint8_t c = p->m2s_buf[p->m2s_tail];
+            p->m2s_tail = (p->m2s_tail + 1) % PTY_RING_CAP;
+            p->m2s_used--;
+            dst[got++] = c;
+            if ((p->termios.c_lflag & 0x0002U) && c == '\n') break;
+        }
+        bool m_closed = (p->master_open == 0);
+        spin_unlock_irqrestore(&p->lock, irq);
+        if (got > 0 || m_closed) return (ssize_t)got;
+        if (flags & O_NONBLOCK) return -EAGAIN;
+        ksem_wait_timeout(&p->m2s_sem, 25);
+    }
+}
+
+static ssize_t pty_slave_write(vfs_node_t *n, const void *buf, size_t len, uint64_t o, uint32_t flags) {
+    (void)o; (void)flags;
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -EIO;
+    const uint8_t *src = buf;
+    bool onlcr = (p->termios.c_oflag & 0x0004U) != 0;
+
+    uint64_t irq = spin_lock_irqsave(&p->lock);
+    for (size_t i = 0; i < len; i++) {
+        if (src[i] == '\n' && onlcr) {
+            pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, '\r');
+        }
+        pty_ring_push(p->s2m_buf, &p->s2m_head, &p->s2m_used, src[i]);
+    }
+    spin_unlock_irqrestore(&p->lock, irq);
+    ksem_signal(&p->s2m_sem);
+    return (ssize_t)len;
+}
+
+static int pty_common_ioctl(vfs_node_t *n, unsigned long req, unsigned long arg) {
+    struct pty_pair *p = n->fs_private;
+    if (!p) return -ENOTTY;
+    if (req == 0x80045430UL && arg) { /* TIOCGPTN */
+        uint32_t num = (uint32_t)p->index;
+        return copy_to_user((void *)arg, &num, 4);
+    }
+    if (req == 0x40045431UL) { /* TIOCSPTLCK */
+        p->locked = false;
+        return 0;
+    }
+    if (req == 0x5413UL && arg) { /* TIOCGWINSZ */
+        uint16_t wsz[4] = { p->ws_row, p->ws_col, p->ws_xpixel, p->ws_ypixel };
+        return copy_to_user((void *)arg, wsz, sizeof(wsz));
+    }
+    if (req == 0x5414UL && arg) { /* TIOCSWINSZ */
+        uint16_t wsz[4];
+        if (copy_from_user(wsz, (const void *)arg, sizeof(wsz)) == 0) {
+            p->ws_row = wsz[0]; p->ws_col = wsz[1]; p->ws_xpixel = wsz[2]; p->ws_ypixel = wsz[3];
+        }
+        return 0;
+    }
+    if (req == 0x5401UL && arg) { /* TCGETS */
+        return copy_to_user((void *)arg, &p->termios, sizeof(p->termios));
+    }
+    if ((req == 0x5402UL || req == 0x5403UL || req == 0x5404UL) && arg) {
+        return copy_from_user(&p->termios, (const void *)arg, sizeof(p->termios));
+    }
+    if (req == 0x540FUL && arg) {
+        int pg = (int)p->fg_pgrp;
+        return copy_to_user((void *)arg, &pg, 4);
+    }
+    if (req == 0x5410UL && arg) {
+        int pg = 1;
+        if (copy_from_user(&pg, (const void *)arg, 4) == 0) p->fg_pgrp = pg;
+        return 0;
+    }
+    if (req == 0x540EUL) return 0; /* TIOCSCTTY */
+    return -ENOTTY;
+}
+
+static short pty_master_poll(vfs_node_t *n, short events) {
+    struct pty_pair *p = n->fs_private;
+    short rev = POLLOUT | POLLWRNORM;
+    if (p && p->s2m_used > 0) rev |= POLLIN | POLLRDNORM;
+    return rev & events;
+}
+
+static short pty_slave_poll(vfs_node_t *n, short events) {
+    struct pty_pair *p = n->fs_private;
+    short rev = POLLOUT | POLLWRNORM;
+    if (p && p->m2s_used > 0) rev |= POLLIN | POLLRDNORM;
+    if (p && p->master_open == 0) rev |= POLLHUP;
+    return rev & events;
+}
+
+static int pty_master_close(vfs_node_t *n) {
+    struct pty_pair *p = n->fs_private;
+    if (p) {
+        p->master_open = 0;
+        p->allocated = false;
+        ksem_signal(&p->m2s_sem);
+    }
+    return 0;
+}
+
+static const struct vfs_ops g_pty_master_ops = {
+    .read = pty_master_read, .write = pty_master_write, .ioctl = pty_common_ioctl,
+    .poll = pty_master_poll, .close = pty_master_close,
+};
+
+static const struct vfs_ops g_pty_slave_ops = {
+    .read = pty_slave_read, .write = pty_slave_write, .ioctl = pty_common_ioctl,
+    .poll = pty_slave_poll,
+};
+
+static int ptmx_allocate_master(file_desc_t **out_fd, uint32_t flags) {
+    for (int i = 0; i < MAX_PTY_PAIRS; i++) {
+        if (!g_ptys[i].allocated) {
+            struct pty_pair *p = &g_ptys[i];
+            memset(p, 0, sizeof(*p));
+            p->allocated = true;
+            p->index = i;
+            spinlock_init(&p->lock);
+            ksem_init(&p->m2s_sem, 0);
+            ksem_init(&p->s2m_sem, 0);
+            p->termios = g_tty_termios;
+            p->ws_row = 30; p->ws_col = 100; p->ws_xpixel = 800; p->ws_ypixel = 480;
+            p->fg_pgrp = 1;
+            p->master_open = 1;
+
+            char pts_name[24];
+            snprintf(pts_name, sizeof(pts_name), "pts/%d", i);
+            devfs_register_device(pts_name, S_IFCHR | 0620, (136ULL << 8) | i, &g_pty_slave_ops, p);
+
+            vfs_node_t *mnode = alloc_vnode("ptmx", S_IFCHR | 0666, &g_pty_master_ops);
+            file_desc_t *fd = kzalloc(sizeof(file_desc_t));
+            if (!mnode || !fd) return -ENOMEM;
+            mnode->fs_private = p;
+            fd->type = FD_TYPE_VNODE;
+            fd->flags = flags;
+            fd->vnode = mnode;
+            fd->refcount = 1;
+            *out_fd = fd;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+/* ==========================================================================
  * Procfs (`/proc`) & Sysfs (`/sys`) Generators
  * ========================================================================== */
 
@@ -867,6 +1103,10 @@ void vfs_init(void) {
     devfs_register_device("tty",     S_IFCHR | 0666, (5ULL << 8) | 0, &g_dev_tty_ops, NULL);
     devfs_register_device("tty0",    S_IFCHR | 0620, (4ULL << 8) | 0, &g_dev_tty_ops, NULL);
     devfs_register_device("tty1",    S_IFCHR | 0620, (4ULL << 8) | 1, &g_dev_tty_ops, NULL);
+    devfs_register_device("tty2",    S_IFCHR | 0620, (4ULL << 8) | 2, &g_dev_tty_ops, NULL);
+    devfs_register_device("tty3",    S_IFCHR | 0620, (4ULL << 8) | 3, &g_dev_tty_ops, NULL);
+    devfs_register_device("tty4",    S_IFCHR | 0620, (4ULL << 8) | 4, &g_dev_tty_ops, NULL);
+    devfs_register_device("ptmx",    S_IFCHR | 0666, (5ULL << 8) | 2, &g_dev_tty_ops, NULL);
     devfs_register_device("ttyS0",   S_IFCHR | 0660, (4ULL << 8) | 64, &g_dev_tty_ops, NULL);
 
     procfs_init();
@@ -914,6 +1154,218 @@ void vfs_node_build_path(vfs_node_t *node, char *buf, size_t cap) {
     buf[pos] = '\0';
 }
 
+static int resolve_dirfd_base(process_t *proc, int dirfd, const char *path,
+                              char *dirfd_buf, size_t cap, const char **out_base) {
+    const char *base = proc ? proc->cwd : "/";
+    if (path && path[0] != '/' && dirfd != AT_FDCWD) {
+        file_desc_t *dfd = proc_get_fd(proc, dirfd);
+        if (!dfd || !dfd->vnode || !S_ISDIR(dfd->vnode->mode)) {
+            return -ENOTDIR;
+        }
+        vfs_node_build_path(dfd->vnode, dirfd_buf, cap);
+        base = dirfd_buf;
+    }
+    *out_base = base;
+    return 0;
+}
+
+int vfs_unlink_at(process_t *proc, int dirfd, const char *path, int flags) {
+    if (!path || path[0] == '\0') return -ENOENT;
+    char dbuf[VFS_PATH_MAX];
+    const char *base = "/";
+    int rc = resolve_dirfd_base(proc, dirfd, path, dbuf, sizeof(dbuf), &base);
+    if (rc < 0) return rc;
+
+    vfs_node_t *target = NULL;
+    rc = vfs_resolve(base, path, false, &target);
+    if (rc < 0) return rc;
+    if (target == g_vfs_root) return -EBUSY;
+
+    if (flags & AT_REMOVEDIR) {
+        if (!S_ISDIR(target->mode)) return -ENOTDIR;
+        if (!list_empty(&target->children)) return -ENOTEMPTY;
+    } else {
+        if (S_ISDIR(target->mode)) return -EISDIR;
+    }
+
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(base, path, &parent, leaf);
+    if (rc < 0) return rc;
+    if (!parent || !parent->ops || !parent->ops->unlink) return -EROFS;
+    return parent->ops->unlink(parent, leaf);
+}
+
+int vfs_symlink_at(process_t *proc, const char *target, int newdirfd, const char *linkpath) {
+    if (!target || !linkpath || linkpath[0] == '\0') return -EINVAL;
+    char dbuf[VFS_PATH_MAX];
+    const char *base = "/";
+    int rc = resolve_dirfd_base(proc, newdirfd, linkpath, dbuf, sizeof(dbuf), &base);
+    if (rc < 0) return rc;
+
+    vfs_node_t *existing = NULL;
+    if (vfs_resolve(base, linkpath, false, &existing) == 0) return -EEXIST;
+
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(base, linkpath, &parent, leaf);
+    if (rc < 0) return rc;
+    if (!parent || !parent->ops || !parent->ops->symlink) return -EROFS;
+    return parent->ops->symlink(parent, leaf, target);
+}
+
+int vfs_link_at(process_t *proc, int olddirfd, const char *oldpath,
+                int newdirfd, const char *newpath, int flags) {
+    if (!oldpath || !newpath) return -EINVAL;
+    char obuf[VFS_PATH_MAX], nbuf[VFS_PATH_MAX];
+    const char *obase = "/", *nbase = "/";
+    int rc = resolve_dirfd_base(proc, olddirfd, oldpath, obuf, sizeof(obuf), &obase);
+    if (rc < 0) return rc;
+    rc = resolve_dirfd_base(proc, newdirfd, newpath, nbuf, sizeof(nbuf), &nbase);
+    if (rc < 0) return rc;
+
+    vfs_node_t *src = NULL;
+    rc = vfs_resolve(obase, oldpath, (flags & 0x400 /* AT_SYMLINK_FOLLOW */) != 0, &src);
+    if (rc < 0) return rc;
+    if (S_ISDIR(src->mode)) return -EPERM;
+
+    vfs_node_t *existing = NULL;
+    if (vfs_resolve(nbase, newpath, false, &existing) == 0) return -EEXIST;
+
+    vfs_node_t *dst_parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(nbase, newpath, &dst_parent, leaf);
+    if (rc < 0) return rc;
+    if (!dst_parent || !dst_parent->ops || !dst_parent->ops->create) return -EROFS;
+
+    vfs_node_t *dst = NULL;
+    rc = dst_parent->ops->create(dst_parent, leaf, src->mode, &dst);
+    if (rc < 0) return rc;
+
+    /* Share backing ramfs storage or copy contents across filesystems */
+    if (src->ops == &g_ramfs_ops && dst->ops == &g_ramfs_ops) {
+        dst->fs_private = src->fs_private;
+        dst->size = src->size;
+        dst->ino = src->ino;
+    } else if (src->size > 0 && src->ops && src->ops->read && dst->ops && dst->ops->write) {
+        uint8_t *tmp = kmalloc(4096);
+        if (tmp) {
+            uint64_t off = 0;
+            while (off < src->size) {
+                ssize_t r = src->ops->read(src, tmp, 4096, off, 0);
+                if (r <= 0) break;
+                dst->ops->write(dst, tmp, (size_t)r, off, 0);
+                off += (uint64_t)r;
+            }
+            kfree(tmp);
+        }
+    }
+    return 0;
+}
+
+int vfs_rename_at(process_t *proc, int olddirfd, const char *oldpath,
+                  int newdirfd, const char *newpath, unsigned int rflags) {
+    if (!oldpath || !newpath) return -EINVAL;
+    char obuf[VFS_PATH_MAX], nbuf[VFS_PATH_MAX];
+    const char *obase = "/", *nbase = "/";
+    int rc = resolve_dirfd_base(proc, olddirfd, oldpath, obuf, sizeof(obuf), &obase);
+    if (rc < 0) return rc;
+    rc = resolve_dirfd_base(proc, newdirfd, newpath, nbuf, sizeof(nbuf), &nbase);
+    if (rc < 0) return rc;
+
+    vfs_node_t *src = NULL;
+    rc = vfs_resolve(obase, oldpath, false, &src);
+    if (rc < 0) return rc;
+
+    vfs_node_t *dst_exist = NULL;
+    bool has_dst = (vfs_resolve(nbase, newpath, false, &dst_exist) == 0);
+    if (has_dst && (rflags & 1U /* RENAME_NOREPLACE */)) return -EEXIST;
+    if (!has_dst && (rflags & 2U /* RENAME_EXCHANGE */)) return -ENOENT;
+    if (src == dst_exist) return 0;
+
+    vfs_node_t *old_parent = NULL, *new_parent = NULL;
+    char old_leaf[VFS_NAME_MAX + 1], new_leaf[VFS_NAME_MAX + 1];
+    if (split_parent_and_base(obase, oldpath, &old_parent, old_leaf) < 0) return -ENOENT;
+    if (split_parent_and_base(nbase, newpath, &new_parent, new_leaf) < 0) return -ENOENT;
+
+    if (rflags & 2U /* RENAME_EXCHANGE */) {
+        char tmp_name[VFS_NAME_MAX + 1];
+        strlcpy(tmp_name, src->name, sizeof(tmp_name));
+        strlcpy(src->name, dst_exist->name, sizeof(src->name));
+        strlcpy(dst_exist->name, tmp_name, sizeof(dst_exist->name));
+        return 0;
+    }
+
+    if (has_dst && new_parent->ops && new_parent->ops->unlink) {
+        new_parent->ops->unlink(new_parent, new_leaf);
+    }
+
+    /* Fast atomic in-tree move for ramfs / tmpfs */
+    if (src->ops == &g_ramfs_ops && new_parent->ops == &g_ramfs_ops) {
+        uint64_t irq1 = spin_lock_irqsave(&old_parent->lock);
+        list_del(&src->sibling);
+        spin_unlock_irqrestore(&old_parent->lock, irq1);
+
+        strlcpy(src->name, new_leaf, sizeof(src->name));
+        src->parent = new_parent;
+
+        uint64_t irq2 = spin_lock_irqsave(&new_parent->lock);
+        list_add_tail(&src->sibling, &new_parent->children);
+        spin_unlock_irqrestore(&new_parent->lock, irq2);
+        return 0;
+    }
+
+    /* Cross-FS / block-FS fallback: copy + unlink */
+    rc = vfs_link_at(proc, olddirfd, oldpath, newdirfd, newpath, 0);
+    if (rc == 0 && old_parent->ops && old_parent->ops->unlink) {
+        old_parent->ops->unlink(old_parent, old_leaf);
+    }
+    return rc;
+}
+
+int vfs_mknod_at(process_t *proc, int dirfd, const char *path, mode_t mode, dev_t dev) {
+    if (!path) return -EINVAL;
+    char dbuf[VFS_PATH_MAX];
+    const char *base = "/";
+    int rc = resolve_dirfd_base(proc, dirfd, path, dbuf, sizeof(dbuf), &base);
+    if (rc < 0) return rc;
+
+    vfs_node_t *existing = NULL;
+    if (vfs_resolve(base, path, false, &existing) == 0) return -EEXIST;
+
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    rc = split_parent_and_base(base, path, &parent, leaf);
+    if (rc < 0) return rc;
+    if (!parent || parent->ops != &g_ramfs_ops) return -EROFS;
+
+    mode_t ftype = mode & S_IFMT;
+    if (ftype == 0) ftype = S_IFREG;
+    vfs_node_t *n = NULL;
+    rc = ramfs_create_child(parent, leaf, (mode & 07777U) | ftype, &n);
+    if (rc == 0 && n) n->rdev = dev;
+    return rc;
+}
+
+int vfs_umount_path(process_t *proc, const char *path) {
+    if (!path) return -EINVAL;
+    vfs_node_t *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1];
+    int rc = split_parent_and_base(proc ? proc->cwd : "/", path, &parent, leaf);
+    if (rc < 0 || !parent) return rc;
+    uint64_t irq = spin_lock_irqsave(&parent->lock);
+    vfs_node_t *child;
+    list_for_each_entry(child, &parent->children, sibling) {
+        if (strcmp(child->name, leaf) == 0 && child->mounted_root) {
+            child->mounted_root = NULL;
+            spin_unlock_irqrestore(&parent->lock, irq);
+            return 0;
+        }
+    }
+    spin_unlock_irqrestore(&parent->lock, irq);
+    return -EINVAL;
+}
+
 int vfs_open_at(process_t *proc, int dirfd, const char *path,
                 uint32_t flags, mode_t mode, file_desc_t **out_fd) {
     if (!path || !out_fd) return -EINVAL;
@@ -927,6 +1379,10 @@ int vfs_open_at(process_t *proc, int dirfd, const char *path,
         }
         vfs_node_build_path(dfd->vnode, dirfd_path, sizeof(dirfd_path));
         base_cwd = dirfd_path;
+    }
+
+    if (strcmp(path, "/dev/ptmx") == 0 || strcmp(path, "/dev/pts/ptmx") == 0) {
+        return ptmx_allocate_master(out_fd, flags);
     }
 
     vfs_node_t *node = NULL;

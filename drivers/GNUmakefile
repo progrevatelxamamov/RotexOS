@@ -37,6 +37,8 @@ SYS_TARGETS := \
     $(BIN_DIR)/hda.sys \
     $(BIN_DIR)/ac97.sys \
     $(BIN_DIR)/ps2.sys \
+    $(BIN_DIR)/i2c_hid.sys \
+    $(BIN_DIR)/wn821n_wifi.sys \
     $(BIN_DIR)/rtc_cmos.sys \
     $(BIN_DIR)/serial_16550.sys
 
@@ -129,6 +131,12 @@ $(BIN_DIR)/ac97.sys: audio/ac97/ac97_sys.c include/rotex_drv_sdk.h sys_driver.ld
 	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
 
 $(BIN_DIR)/ps2.sys: input/ps2/ps2_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/i2c_hid.sys: input/i2c_hid/i2c_hid_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+$(BIN_DIR)/wn821n_wifi.sys: net/wn821n_wifi/wn821n_wifi_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
 
 $(BIN_DIR)/rtc_cmos.sys: char/rtc_cmos/rtc_cmos_sys.c include/rotex_drv_sdk.h sys_driver.lds | $(BIN_DIR)

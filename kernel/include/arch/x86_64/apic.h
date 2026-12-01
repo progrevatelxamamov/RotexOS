@@ -34,6 +34,7 @@ uint64_t time_nanoseconds_since_boot(void);
 uint64_t time_monotonic_sec(void);
 int64_t  time_realtime_sec(void);
 void     time_get_realtime(int64_t *sec, int64_t *nsec);
+void     time_set_realtime(int64_t sec, int64_t nsec);
 void     time_get_monotonic(int64_t *sec, int64_t *nsec);
 void     time_udelay(uint64_t usec);
 void     time_mdelay(uint64_t msec);

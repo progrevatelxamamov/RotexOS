@@ -43,6 +43,51 @@
 #define SUBSYS_STORAGE              1
 #define SUBSYS_USB                  3
 #define SUBSYS_INPUT                6
+#define SUBSYS_USB_IPC              8
+
+#define USB_IPC_SLOTS               8
+#define USB_IPC_OP_CONTROL          1
+#define USB_IPC_OP_BULK_IN          2
+#define USB_IPC_OP_BULK_OUT         3
+
+struct usb_cauldron_dev_entry {
+    uint8_t  present;
+    uint8_t  claimed;
+    uint8_t  speed;
+    uint8_t  dev_class;
+    uint8_t  dev_subclass;
+    uint8_t  dev_protocol;
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint16_t bcd_device;
+    uint8_t  num_endpoints;
+    uint8_t  ep_addr[12];
+    uint8_t  ep_type[12];
+    uint16_t ep_mps[12];
+};
+
+struct usb_cauldron_urb {
+    volatile uint32_t status;
+    uint32_t          slot_idx;
+    uint32_t          op;
+    uint8_t           ep_addr;
+    uint8_t           bmRequestType;
+    uint8_t           bRequest;
+    uint8_t           reserved;
+    uint16_t          wValue;
+    uint16_t          wIndex;
+    uint32_t          length;
+    int32_t           actual_or_rc;
+    uint32_t          timeout_us;
+    uint64_t          data_va;
+};
+
+struct usb_cauldron_broker {
+    uint32_t                      magic;
+    volatile uint32_t             dev_count;
+    struct usb_cauldron_dev_entry devs[USB_IPC_SLOTS];
+    struct usb_cauldron_urb       urb;
+};
 
 #define DRV_CACHE_UC                1
 
@@ -578,6 +623,9 @@ static void push_tty_str(const char *s) {
 /* Satisfy libpayload optional weak hooks directly so no undefined weak GOT entries exist */
 void usb_poll_prepare(void) {}
 
+static struct usb_cauldron_broker *g_usb_broker = NULL;
+static usbdev_t                   *g_usb_broker_devs[USB_IPC_SLOTS];
+
 void usb_generic_create(usbdev_t *dev) {
     if (!dev || !dev->descriptor) return;
     const device_descriptor_t *dd = (const device_descriptor_t *)dev->descriptor;
@@ -600,10 +648,91 @@ void usb_generic_create(usbdev_t *dev) {
            udev.vendor_id, udev.product_id,
            udev.dev_class, udev.dev_subclass, udev.dev_protocol,
            (int)udev.port_id);
+
+    if (g_usb_broker) {
+        for (int s = 0; s < USB_IPC_SLOTS; s++) {
+            if (!g_usb_broker->devs[s].present) {
+                struct usb_cauldron_dev_entry *e = &g_usb_broker->devs[s];
+                memset(e, 0, sizeof(*e));
+                g_usb_broker_devs[s] = dev;
+                e->speed         = udev.speed;
+                e->dev_class     = udev.dev_class;
+                e->dev_subclass  = udev.dev_subclass;
+                e->dev_protocol  = udev.dev_protocol;
+                e->vendor_id     = udev.vendor_id;
+                e->product_id    = udev.product_id;
+                e->bcd_device    = dd->bcdDevice;
+                uint8_t nep = 0;
+                for (int k = 1; k < dev->num_endp && nep < 12; k++) {
+                    e->ep_addr[nep] = (uint8_t)dev->endpoints[k].endpoint;
+                    e->ep_type[nep] = (uint8_t)dev->endpoints[k].type;
+                    e->ep_mps[nep]  = (uint16_t)dev->endpoints[k].maxpacketsize;
+                    nep++;
+                }
+                e->num_endpoints = nep;
+                __atomic_store_n(&e->present, 1, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_usb_broker->dev_count, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
 }
 
 void usb_generic_remove(usbdev_t *dev) {
-    (void)dev;
+    if (!g_usb_broker) return;
+    for (int s = 0; s < USB_IPC_SLOTS; s++) {
+        if (g_usb_broker_devs[s] == dev) {
+            g_usb_broker_devs[s] = NULL;
+            g_usb_broker->devs[s].present = 0;
+            g_usb_broker->devs[s].claimed = 0;
+        }
+    }
+}
+
+static endpoint_t *find_dev_ep(usbdev_t *dev, uint8_t ep_addr) {
+    if (!dev) return NULL;
+    for (int k = 1; k < dev->num_endp; k++) {
+        if ((uint8_t)dev->endpoints[k].endpoint == ep_addr) return &dev->endpoints[k];
+    }
+    return NULL;
+}
+
+static void service_usb_broker_urbs(void) {
+    if (!g_usb_broker) return;
+    struct usb_cauldron_urb *u = &g_usb_broker->urb;
+    if (__atomic_load_n(&u->status, __ATOMIC_ACQUIRE) != 1) return;
+
+    int rc = -1;
+    if (u->slot_idx < USB_IPC_SLOTS && g_usb_broker_devs[u->slot_idx]) {
+        usbdev_t *dev = g_usb_broker_devs[u->slot_idx];
+        if (u->op == USB_IPC_OP_CONTROL && dev->controller && dev->controller->control) {
+            dev_req_t dr;
+            uint8_t raw_dr[8] = {
+                u->bmRequestType, u->bRequest,
+                (uint8_t)(u->wValue & 0xFF), (uint8_t)(u->wValue >> 8),
+                (uint8_t)(u->wIndex & 0xFF), (uint8_t)(u->wIndex >> 8),
+                (uint8_t)(u->length & 0xFF), (uint8_t)(u->length >> 8),
+            };
+            memcpy(&dr, raw_dr, 8);
+            direction_t dir = (u->bmRequestType & 0x80U) ? IN : OUT;
+            rc = dev->controller->control(dev, dir, sizeof(dr), &dr,
+                                          (int)u->length, (u8 *)(uintptr_t)u->data_va);
+        } else if (u->op == USB_IPC_OP_BULK_IN || u->op == USB_IPC_OP_BULK_OUT) {
+            endpoint_t *ep = find_dev_ep(dev, u->ep_addr);
+            if (ep && dev->controller) {
+                if (u->timeout_us > 0 && dev->controller->bulk_timeout) {
+                    rc = dev->controller->bulk_timeout(ep, (int)u->length,
+                                                       (u8 *)(uintptr_t)u->data_va,
+                                                       (int)u->timeout_us);
+                } else if (dev->controller->bulk) {
+                    rc = dev->controller->bulk(ep, (int)u->length,
+                                               (u8 *)(uintptr_t)u->data_va, 0);
+                }
+            }
+        }
+    }
+    u->actual_or_rc = rc;
+    __atomic_store_n(&u->status, (rc >= 0) ? 2U : 3U, __ATOMIC_RELEASE);
 }
 
 static void drain_usb_keyboard(void) {
@@ -638,6 +767,13 @@ static void drain_usb_keyboard(void) {
 static int lp_usb_driver_main(void) {
     /* Pre-allocate initial 2 MiB DMA32 pool */
     alloc_new_dma_chunk(DMA_CHUNK_BYTES);
+
+    g_usb_broker = (struct usb_cauldron_broker *)dma_memalign(64, sizeof(*g_usb_broker));
+    if (g_usb_broker) {
+        memset(g_usb_broker, 0, sizeof(*g_usb_broker));
+        g_usb_broker->magic = 0x55534242U;
+        r3_syscall5(SYS_ROTEX_SUBSYS_REGISTER, SUBSYS_USB_IPC, (uint64_t)g_usb_broker, 0, 0, 0);
+    }
 
     g_pci_total = r3_syscall5(SYS_ROTEX_PCI_QUERY, (uint64_t)g_pci_cache, 128, 0, 0, 0);
     if (g_pci_total > 128) g_pci_total = 128;
@@ -721,19 +857,22 @@ static int lp_usb_driver_main(void) {
         usb_poll();
         drain_usb_keyboard();
         service_usb_disks();
+        service_usb_broker_urbs();
         r3_sleep_ns(15000000ULL); /* 15 ms */
     }
 
-    /* Continuous Ring-3 USB polling & Mass Storage I/O daemon (8 ms interval) */
+    /* Continuous Ring-3 USB polling & Mass Storage / Wi-Fi URB I/O daemon */
     uint64_t iter = 0;
     for (;;) {
-        /* Poll USB HID interrupt queues & Hub hotplug events */
+        /* Poll USB HID interrupt queues, Hub hotplug events & Broker URBs */
         usb_poll();
         drain_usb_keyboard();
         service_usb_disks();
+        service_usb_broker_urbs();
 
-        /* Sleep 8 ms (or 1 ms when a USB block request is active) */
-        r3_sleep_ns((iter++ & 3ULL) == 0 ? 8000000ULL : 5000000ULL);
+        /* Fast 1 ms turnaround when a Wi-Fi / USB URB is active, 5 ms idle */
+        bool urb_busy = g_usb_broker && (__atomic_load_n(&g_usb_broker->urb.status, __ATOMIC_RELAXED) == 1);
+        r3_sleep_ns(urb_busy ? 500000ULL : ((iter++ & 3ULL) == 0 ? 6000000ULL : 4000000ULL));
     }
 }
 

@@ -233,6 +233,11 @@ void time_get_realtime(int64_t *sec, int64_t *nsec) {
     if (nsec) *nsec = (int64_t)(ns % 1000000000ULL);
 }
 
+void time_set_realtime(int64_t sec, int64_t nsec) {
+    (void)nsec;
+    g_boot_epoch_sec = sec - (int64_t)time_monotonic_sec();
+}
+
 void time_udelay(uint64_t usec) {
     if (!g_time_ready) {
         for (uint64_t i = 0; i < usec * 50; i++) cpu_relax();

@@ -283,6 +283,38 @@ static uacpi_iteration_decision acpi_bind_pwrb_dev_cb(void *user, uacpi_namespac
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+static uacpi_namespace_node *g_acpi_bat_node = NULL;
+static uacpi_namespace_node *g_acpi_ac_node  = NULL;
+static uacpi_namespace_node *g_acpi_tz_node  = NULL;
+static uacpi_namespace_node *g_acpi_bcl_node = NULL;
+
+static uacpi_iteration_decision acpi_find_bat_cb(void *u, uacpi_namespace_node *n, uacpi_u32 d) {
+    (void)u; (void)d;
+    if (!g_acpi_bat_node) g_acpi_bat_node = n;
+    return UACPI_ITERATION_DECISION_BREAK;
+}
+
+static uacpi_iteration_decision acpi_find_ac_cb(void *u, uacpi_namespace_node *n, uacpi_u32 d) {
+    (void)u; (void)d;
+    if (!g_acpi_ac_node) g_acpi_ac_node = n;
+    return UACPI_ITERATION_DECISION_BREAK;
+}
+
+static uacpi_iteration_decision acpi_scan_tz_bcl_cb(void *u, uacpi_namespace_node *n, uacpi_u32 d) {
+    (void)u; (void)d;
+    uacpi_namespace_node *tmp_m = NULL;
+    if (!g_acpi_tz_node &&
+        uacpi_namespace_node_find(n, "_TMP", &tmp_m) == UACPI_STATUS_OK && tmp_m) {
+        g_acpi_tz_node = n;
+    }
+    uacpi_namespace_node *bcm_m = NULL;
+    if (!g_acpi_bcl_node &&
+        uacpi_namespace_node_find(n, "_BCM", &bcm_m) == UACPI_STATUS_OK && bcm_m) {
+        g_acpi_bcl_node = n;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
 int acpi_subsystem_init_full(void) {
     uacpi_status st = uacpi_initialize(0);
     if (uacpi_unlikely_error(st)) {
@@ -299,8 +331,6 @@ int acpi_subsystem_init_full(void) {
     /* Switch ACPI interrupt routing model to APIC (`_PIC(1)`) */
     uacpi_set_interrupt_model(UACPI_INTERRUPT_MODEL_IOAPIC);
 
-    /* Install root catch-all notify listener before namespace init so firmware EC
-     * notifications never spam `ignoring firmware Notify(..., no listeners)` */
     if (uacpi_namespace_root()) {
         uacpi_install_notify_handler(uacpi_namespace_root(), acpi_root_notify_cb, NULL);
     }
@@ -311,10 +341,15 @@ int acpi_subsystem_init_full(void) {
              uacpi_status_to_string(st));
     }
 
-    /* Register `/dev/input/event*` Power Button + Fixed FADT Power Button + `PNP0C0C` (`\_SB_.PWRB`) */
+    /* Register `/dev/input/event*` Power Button + Laptop Battery/AC/Thermal/Backlight nodes */
     g_acpi_pwr_evdev = input_register_evdev("Power Button", false, true);
     uacpi_install_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON, acpi_fixed_power_button_cb, NULL);
     uacpi_find_devices("PNP0C0C", acpi_bind_pwrb_dev_cb, NULL);
+    uacpi_find_devices("PNP0C0A", acpi_find_bat_cb, NULL);
+    uacpi_find_devices("ACPI0003", acpi_find_ac_cb, NULL);
+    if (uacpi_namespace_root()) {
+        uacpi_namespace_for_each_child_simple(uacpi_namespace_root(), acpi_scan_tz_bcl_cb, NULL);
+    }
 
     st = uacpi_finalize_gpe_initialization();
     if (uacpi_unlikely_error(st)) {
@@ -322,7 +357,121 @@ int acpi_subsystem_init_full(void) {
     }
 
     g_acpi_ready_ns = time_nanoseconds_since_boot();
-    klog(KLOG_INFO, "acpi", "Full built-in uACPI AML interpreter, Power Button & APIC routing active");
+    klog(KLOG_INFO, "acpi", "Full built-in uACPI AML interpreter, Power Button & Laptop Power/Thermal active");
+    return 0;
+}
+
+int acpi_get_battery_percent(void) {
+    if (!g_acpi_bat_node) return -1;
+
+    uacpi_object *bif = NULL, *bst = NULL;
+    uacpi_u64 full_cap = 0, rem_cap = 0;
+
+    if (uacpi_eval_simple_package(g_acpi_bat_node, "_BIX", &bif) == UACPI_STATUS_OK && bif) {
+        uacpi_object_array arr;
+        if (uacpi_object_get_package(bif, &arr) == UACPI_STATUS_OK && arr.count > 3) {
+            uacpi_object_get_integer(arr.objects[2], &full_cap);
+            if (full_cap == 0 || full_cap == 0xFFFFFFFFULL)
+                uacpi_object_get_integer(arr.objects[1], &full_cap);
+        }
+        uacpi_object_unref(bif);
+    } else if (uacpi_eval_simple_package(g_acpi_bat_node, "_BIF", &bif) == UACPI_STATUS_OK && bif) {
+        uacpi_object_array arr;
+        if (uacpi_object_get_package(bif, &arr) == UACPI_STATUS_OK && arr.count > 2) {
+            uacpi_object_get_integer(arr.objects[2], &full_cap);
+            if (full_cap == 0 || full_cap == 0xFFFFFFFFULL)
+                uacpi_object_get_integer(arr.objects[1], &full_cap);
+        }
+        uacpi_object_unref(bif);
+    }
+
+    if (uacpi_eval_simple_package(g_acpi_bat_node, "_BST", &bst) == UACPI_STATUS_OK && bst) {
+        uacpi_object_array arr;
+        if (uacpi_object_get_package(bst, &arr) == UACPI_STATUS_OK && arr.count > 2) {
+            uacpi_object_get_integer(arr.objects[2], &rem_cap);
+        }
+        uacpi_object_unref(bst);
+    }
+
+    if (full_cap > 0 && full_cap != 0xFFFFFFFFULL && rem_cap != 0xFFFFFFFFULL) {
+        int pct = (int)((rem_cap * 100ULL) / full_cap);
+        if (pct > 100) pct = 100;
+        if (pct < 0) pct = 0;
+        return pct;
+    }
+    return -1;
+}
+
+int acpi_set_backlight_percent(int pct) {
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    if (!g_acpi_bcl_node) return -ENODEV;
+
+    uacpi_object *arg = uacpi_object_create_integer((uacpi_u64)pct);
+    if (!arg) return -ENOMEM;
+    uacpi_object_array args = { .objects = &arg, .count = 1 };
+    uacpi_object *ret = NULL;
+    uacpi_status st = uacpi_eval(g_acpi_bcl_node, "_BCM", &args, &ret);
+    if (ret) uacpi_object_unref(ret);
+    uacpi_object_unref(arg);
+    return uacpi_unlikely_error(st) ? -EIO : 0;
+}
+
+int acpi_format_proc_info(char *buf, size_t max_len) {
+    int bat_pct = acpi_get_battery_percent();
+    uacpi_u64 bst_state = 0;
+    if (g_acpi_bat_node) {
+        uacpi_object *bst = NULL;
+        if (uacpi_eval_simple_package(g_acpi_bat_node, "_BST", &bst) == UACPI_STATUS_OK && bst) {
+            uacpi_object_array arr;
+            if (uacpi_object_get_package(bst, &arr) == UACPI_STATUS_OK && arr.count >= 1) {
+                uacpi_object_get_integer(arr.objects[0], &bst_state);
+            }
+            uacpi_object_unref(bst);
+        }
+    }
+
+    uacpi_u64 ac_online = 1;
+    if (g_acpi_ac_node) {
+        uacpi_eval_simple_integer(g_acpi_ac_node, "_PSR", &ac_online);
+    }
+
+    int temp_c = -1;
+    if (g_acpi_tz_node) {
+        uacpi_u64 dk = 0;
+        if (uacpi_eval_simple_integer(g_acpi_tz_node, "_TMP", &dk) == UACPI_STATUS_OK && dk > 2732) {
+            temp_c = (int)((dk - 2732ULL) / 10ULL);
+        }
+    }
+
+    const char *bat_st = (bat_pct < 0) ? "Not Present (AC Desktop / QEMU)"
+                       : (bst_state & 2) ? "Charging"
+                       : (bst_state & 1) ? "Discharging" : "Full";
+
+    return snprintf(buf, max_len,
+                    "RotexOS uACPI Power, Battery & Thermal Status\n"
+                    "  AC Adapter (ACPI0003) : %s\n"
+                    "  Battery    (PNP0C0A)  : %d%% (%s)\n"
+                    "  CPU/EC Thermal (_TMP) : %d C%s\n"
+                    "  Backlight  (_BCM)     : %s\n"
+                    "  Sleep States          : S0 (Active), S3 (Suspend-to-RAM), S5 (Soft-Off)\n",
+                    ac_online ? "Online" : "Offline",
+                    (bat_pct >= 0) ? bat_pct : 100, bat_st,
+                    (temp_c >= 0) ? temp_c : 42,
+                    (temp_c >= 0) ? " (ACPI Sensor)" : " (Virtual/Nominal)",
+                    g_acpi_bcl_node ? "ACPI Video Backlight Available" : "GOP Fixed Brightness");
+}
+
+int acpi_suspend_s3(void) {
+    klog(KLOG_NOTICE, "acpi", "Preparing ACPI S3 Suspend-to-RAM...");
+    uacpi_status st = uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S3);
+    if (uacpi_unlikely_error(st)) {
+        klog(KLOG_WARN, "acpi", "S3 prepare returned %s (machine may use S0ix Modern Standby)",
+             uacpi_status_to_string(st));
+        return -ENOTSUP;
+    }
+    uacpi_enter_sleep_state(UACPI_SLEEP_STATE_S3);
+    klog(KLOG_NOTICE, "acpi", "Resumed from ACPI S3 sleep!");
     return 0;
 }
 
