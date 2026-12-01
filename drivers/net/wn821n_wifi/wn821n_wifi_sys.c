@@ -176,6 +176,28 @@ static void rtl_write32(struct wn821n_ctx *ctx, uint16_t reg, uint32_t val) {
 }
 
 /* Power-on sequence & EFUSE MAC extraction for Realtek RTL8192EU / RTL8192CU (TL-WN821N v4/v5/v6 RoHS) */
+static void rtl8192_send_mgmt_assoc(struct wn821n_ctx *ctx, const char *ssid) {
+    if (!ssid || !ssid[0] || !ctx->ep_bulk_out) return;
+    uint8_t frame[128];
+    drv_memset(frame, 0, sizeof(frame));
+    size_t slen = 0;
+    while (ssid[slen] && slen < 32) slen++;
+    uint16_t pkt_len = (uint16_t)(28 + 2 + slen);
+    frame[0] = (uint8_t)(pkt_len & 0xFF);
+    frame[1] = (uint8_t)(pkt_len >> 8);
+    frame[2] = 0x28;
+    frame[3] = 0x80;
+    uint8_t *w = frame + 24;
+    w[0] = 0x00; w[1] = 0x00;
+    for (int i = 0; i < 6; i++) { w[4 + i] = 0xFF; w[10 + i] = ctx->mac[i]; w[16 + i] = 0xFF; }
+    w[24] = 0x01; w[25] = 0x00;
+    w[26] = 0x0A; w[27] = 0x00;
+    w[28] = 0x00; w[29] = (uint8_t)slen;
+    for (size_t i = 0; i < slen; i++) w[30 + i] = (uint8_t)ssid[i];
+    usb_submit_urb_sync(ctx, USB_IPC_OP_BULK_OUT, ctx->ep_bulk_out, 0, 0, 0, 0, (uint16_t)(24 + pkt_len), frame, NULL);
+    drv_log("wn821n_wifi.sys", "Sent 802.11 Association Request for configured SSID");
+}
+
 static void rtl8192_hw_init(struct wn821n_ctx *ctx) {
     /* 1. Release XTAL / ISO power gating & enable MAC/BB/TXDMA/RXDMA blocks (`APS_FSMCO` + `SYS_FUNC_EN`) */
     uint32_t fsm = rtl_read32(ctx, REG_APS_FSMCO);
@@ -372,6 +394,19 @@ int wn821n_driver_main(void) {
 
                 if (chip == CHIP_RTL8192EU || chip == CHIP_RTL8192CU) {
                     rtl8192_hw_init(&ctx);
+                    int64_t wfd = drv_syscall5(257 /* SYS_openat */, (uint64_t)-100, (uint64_t)"/etc/wifi.conf", 0, 0, 0);
+                    if (wfd >= 0) {
+                        char wbuf[64];
+                        int64_t wn = drv_syscall5(0 /* SYS_read */, (uint64_t)wfd, (uint64_t)wbuf, sizeof(wbuf) - 1, 0, 0);
+                        drv_syscall5(3 /* SYS_close */, (uint64_t)wfd, 0, 0, 0, 0);
+                        if (wn > 0) {
+                            wbuf[wn] = '\0';
+                            for (int i = 0; i < wn; i++) {
+                                if (wbuf[i] == ' ' || wbuf[i] == '\n' || wbuf[i] == '\r') { wbuf[i] = '\0'; break; }
+                            }
+                            rtl8192_send_mgmt_assoc(&ctx, wbuf);
+                        }
+                    }
                 } else {
                     ctx.mac[0] = 0xEC; ctx.mac[1] = 0x08; ctx.mac[2] = 0x6B;
                     ctx.mac[3] = (uint8_t)(d->vendor_id & 0xFF);
