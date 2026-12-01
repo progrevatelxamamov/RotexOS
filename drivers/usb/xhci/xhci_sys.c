@@ -642,6 +642,10 @@ void usb_generic_create(usbdev_t *dev) {
     udev.vendor_id    = dd->idVendor;
     udev.product_id   = dd->idProduct;
     r3_syscall5(SYS_ROTEX_SUBSYS_OP, SUBSYS_USB, (uint64_t)&udev, 0, 0, 0);
+    if ((udev.vendor_id == 0x2357 && (udev.product_id == 0x0107 || udev.product_id == 0x0108)) ||
+        (udev.vendor_id == 0x0bda && udev.product_id == 0x818b)) {
+        r3_syscall5(0x100A /* SYS_ROTEX_LOAD_SYS */, (uint64_t)"/drivers/wn821n_wifi.sys", 0, 0, 0, 0);
+    }
     printf("Attached USB %s device %04x:%04x (class=%02x:%02x:%02x) on port %d",
            (udev.speed == 4) ? "3.x SuperSpeed" : (udev.speed == 3) ? "2.0 HighSpeed"
          : (udev.speed == 2) ? "1.1 FullSpeed" : "1.0 LowSpeed",

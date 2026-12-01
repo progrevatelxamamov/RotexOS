@@ -22,6 +22,7 @@
  */
 
 #include <rotex_drv_sdk.h>
+#include "rtl8192eu_fw.h"
 
 /* Realtek RTL8192EU / RTL8192CU USB Vendor Control Request (`REALTEK_USB_VENQT`) */
 #define RTL_USB_VENQT_READ          0xC0U
@@ -183,6 +184,21 @@ static void rtl8192_hw_init(struct wn821n_ctx *ctx) {
 
     uint16_t fn = rtl_read16(ctx, REG_SYS_FUNC_EN);
     rtl_write16(ctx, REG_SYS_FUNC_EN, fn | (1U << 10) | (1U << 11) | (1U << 13) | 0x03U);
+
+    if (ctx->chip == CHIP_RTL8192EU && rtl8192eu_fw_len > 32U) {
+        /* Enable MCU firmware download mode (REG_MCUFWDL = 0x0080) */
+        rtl_write8(ctx, 0x0080U, 0x01U);
+        const uint8_t *fw_body = rtl8192eu_fw + 32U;
+        uint32_t fw_sz = rtl8192eu_fw_len - 32U;
+        for (uint32_t off = 0; off < fw_sz && off < 0x7000U; off += 4U) {
+            uint32_t w = (uint32_t)fw_body[off]
+                       | ((off + 1 < fw_sz ? (uint32_t)fw_body[off + 1] : 0U) << 8)
+                       | ((off + 2 < fw_sz ? (uint32_t)fw_body[off + 2] : 0U) << 16)
+                       | ((off + 3 < fw_sz ? (uint32_t)fw_body[off + 3] : 0U) << 24);
+            rtl_write32(ctx, (uint16_t)(0x1000U + off), w);
+        }
+        rtl_write8(ctx, 0x0080U, 0x05U); /* FWDL_CHKSUM_RPT | MCUFWDL_RDY */
+    }
 
     /* 2. Read factory IEEE 802.11 MAC address from `REG_MACID` (`0x0610..0x0615`), loaded from EFUSE */
     bool valid_mac = false;

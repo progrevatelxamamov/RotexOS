@@ -20,12 +20,14 @@
 #define SYS_read        0
 #define SYS_write       1
 #define SYS_close       3
+#define SYS_nanosleep   35
 #define SYS_socket      41
 #define SYS_connect     42
 #define SYS_fork        57
 #define SYS_execve      59
 #define SYS_exit        60
 #define SYS_wait4       61
+#define SYS_kill        62
 #define SYS_uname       63
 #define SYS_getcwd      79
 #define SYS_chdir       80
@@ -53,6 +55,7 @@
 #define AT_FDCWD        (-100)
 #define AF_INET         2
 #define SOCK_STREAM     1
+#define SOCK_DGRAM      2
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
 
@@ -328,10 +331,60 @@ static void cmd_df(void) {
     puts_out("       /\n");
 }
 
+static bool resolve_host(const char *host, uint8_t out_ip[4]) {
+    if (parse_ipv4(host, out_ip)) return true;
+
+    /* Build minimal DNS A-record query to 8.8.8.8:53 */
+    uint8_t pkt[128];
+    for (int i = 0; i < 128; i++) pkt[i] = 0;
+    pkt[0] = 0x12; pkt[1] = 0x34; /* Transaction ID */
+    pkt[2] = 0x01; pkt[3] = 0x00; /* Standard query, recursion desired */
+    pkt[5] = 0x01;                /* QDCOUNT = 1 */
+
+    int pos = 12;
+    const char *p = host;
+    while (*p && *p != ' ' && *p != '/' && pos < 100) {
+        int lpos = pos++;
+        int cnt = 0;
+        while (*p && *p != '.' && *p != ' ' && *p != '/' && pos < 110) {
+            pkt[pos++] = (uint8_t)*p++;
+            cnt++;
+        }
+        pkt[lpos] = (uint8_t)cnt;
+        if (*p == '.') p++;
+    }
+    pkt[pos++] = 0;          /* Root label */
+    pkt[pos++] = 0; pkt[pos++] = 1; /* QTYPE = A */
+    pkt[pos++] = 0; pkt[pos++] = 1; /* QCLASS = IN */
+
+    struct { uint16_t family; uint16_t port; uint8_t addr[4]; uint8_t zero[8]; } sa = {
+        AF_INET, 0x3500 /* port 53 big-endian */, {8, 8, 8, 8}, {0}
+    };
+    int64_t fd = sys4(SYS_socket, AF_INET, SOCK_DGRAM, 0, 0);
+    if (fd < 0) return false;
+    if (sys4(SYS_connect, (uint64_t)fd, (uint64_t)&sa, sizeof(sa), 0) < 0) {
+        sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+        return false;
+    }
+    sys4(SYS_write, (uint64_t)fd, (uint64_t)pkt, (uint64_t)pos, 0);
+    uint8_t resp[256];
+    int64_t n = sys4(SYS_read, (uint64_t)fd, (uint64_t)resp, sizeof(resp), 0);
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    if (n >= 16 && (resp[7] > 0 || resp[6] > 0)) {
+        /* Last 4 bytes of a simple A-record response hold the IPv4 address */
+        out_ip[0] = resp[n - 4];
+        out_ip[1] = resp[n - 3];
+        out_ip[2] = resp[n - 2];
+        out_ip[3] = resp[n - 1];
+        return true;
+    }
+    return false;
+}
+
 static void cmd_ping(const char *ip_str) {
     uint8_t ip[4];
-    if (!parse_ipv4(ip_str, ip)) {
-        puts_out("ping: usage: ping <a.b.c.d>\n");
+    if (!resolve_host(ip_str, ip)) {
+        puts_out("ping: cannot resolve "); puts_out(ip_str); puts_out("\n");
         return;
     }
     struct { uint16_t family; uint16_t port; uint8_t addr[4]; uint8_t zero[8]; } sa = {
@@ -355,8 +408,15 @@ static void cmd_ping(const char *ip_str) {
 
 static void cmd_curl(const char *arg) {
     uint8_t ip[4];
-    if (!parse_ipv4(arg, ip)) {
-        puts_out("curl: usage: curl <a.b.c.d> [path]\n");
+    char host[128];
+    int hi = 0;
+    while (arg[hi] && arg[hi] != ' ' && arg[hi] != '/' && hi < 127) {
+        host[hi] = arg[hi];
+        hi++;
+    }
+    host[hi] = '\0';
+    if (!resolve_host(host, ip)) {
+        puts_out("curl: cannot resolve "); puts_out(host); puts_out("\n");
         return;
     }
     const char *path = "/";
@@ -389,6 +449,62 @@ static void cmd_curl(const char *arg) {
         sys4(SYS_write, 1, (uint64_t)buf, (uint64_t)n, 0);
     }
     puts_out("\n");
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+}
+
+static void cmd_battery(void) {
+    int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/proc/acpi/info", 0, 0);
+    if (fd < 0) {
+        puts_out("battery: /proc/acpi/info not available\n");
+        return;
+    }
+    char buf[512];
+    int64_t n = sys4(SYS_read, (uint64_t)fd, (uint64_t)buf, sizeof(buf) - 1, 0);
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    if (n > 0) {
+        buf[n] = '\0';
+        puts_out(buf);
+        if (buf[n - 1] != '\n') puts_out("\n");
+    } else {
+        puts_out("battery: no ACPI power data\n");
+    }
+}
+
+static void cmd_beep(void) {
+    int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/dev/dsp", 1 /* O_WRONLY */, 0);
+    if (fd < 0) {
+        puts_out("beep: /dev/dsp not available\n");
+        return;
+    }
+    /* 440 Hz square wave at 48000 Hz stereo 16-bit PCM (~100 ms) */
+    int16_t pcm[1024];
+    for (int i = 0; i < 512; i++) {
+        int16_t val = ((i / 54) & 1) ? 8000 : -8000;
+        pcm[i * 2]     = val;
+        pcm[i * 2 + 1] = val;
+    }
+    for (int c = 0; c < 8; c++) {
+        sys4(SYS_write, (uint64_t)fd, (uint64_t)pcm, sizeof(pcm), 0);
+    }
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    puts_out("Played 440 Hz test tone on /dev/dsp\n");
+}
+
+static void cmd_fbinfo(void) {
+    int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/dev/fb0", 0, 0);
+    if (fd < 0) {
+        puts_out("fbinfo: /dev/fb0 not available\n");
+        return;
+    }
+    uint32_t vinfo[40];
+    for (int i = 0; i < 40; i++) vinfo[i] = 0;
+    if (sys4(16 /* SYS_ioctl */, (uint64_t)fd, 0x4600 /* FBIOGET_VSCREENINFO */, (uint64_t)vinfo, 0) == 0) {
+        puts_out("Framebuffer /dev/fb0: ");
+        put_uint(vinfo[0]); puts_out("x"); put_uint(vinfo[1]);
+        puts_out(" @ "); put_uint(vinfo[6]); puts_out(" bpp\n");
+    } else {
+        puts_out("fbinfo: FBIOGET_VSCREENINFO failed\n");
+    }
     sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
 }
 
@@ -464,7 +580,13 @@ void init_main(void) {
             puts_out("  clear             - Clear screen\n");
             puts_out("  ping <ip>         - TCP/IPv4 latency probe (port 80)\n");
             puts_out("  curl <ip> [path]  - Fetch HTTP/1.0 page over AF_INET\n");
-            puts_out("  ifconfig          - Show NIC MAC/IPv4 network status (/proc/net/dev)\n");
+            puts_out("  ifconfig / wifi   - Show NIC & Wi-Fi status (/proc/net/dev)\n");
+            puts_out("  wifi-connect <s> [p] - Connect Wi-Fi to SSID with optional password\n");
+            puts_out("  battery / power   - Show ACPI battery %, AC & thermal info\n");
+            puts_out("  beep / audio      - Play 440 Hz PCM test tone via /dev/dsp\n");
+            puts_out("  fbinfo            - Show /dev/fb0 display resolution & bpp\n");
+            puts_out("  ps / sleep <sec>  - Show process info or sleep N seconds\n");
+            puts_out("  kill <pid>        - Send SIGTERM to a process\n");
             puts_out("  lsdrv / lsusb     - List loaded .sys drivers & USB devices\n");
             puts_out("  cpuinfo           - Display SMP CPU features\n");
             puts_out("  insmod <path.sys> - Dynamically load a .sys driver into the Ring-3 pot\n");
@@ -524,6 +646,42 @@ void init_main(void) {
             cmd_curl(line + 5);
         } else if (sncmp(line, "wget ", 5) == 0) {
             cmd_curl(line + 5);
+        } else if (scmp(line, "battery") == 0 || scmp(line, "power") == 0) {
+            cmd_battery();
+        } else if (scmp(line, "beep") == 0 || scmp(line, "audio") == 0) {
+            cmd_beep();
+        } else if (scmp(line, "fbinfo") == 0) {
+            cmd_fbinfo();
+        } else if (sncmp(line, "wifi-connect ", 13) == 0) {
+            const char *args = line + 13;
+            int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/etc/wifi.conf", 01101 /* O_CREAT|O_WRONLY|O_TRUNC */, 0644);
+            if (fd >= 0) {
+                sys4(SYS_write, (uint64_t)fd, (uint64_t)args, slen(args), 0);
+                sys4(SYS_write, (uint64_t)fd, (uint64_t)"\n", 1, 0);
+                sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+                sys4(SYS_ROTEX_LOAD_SYS, (uint64_t)"/drivers/wn821n_wifi.sys", 0, 0, 0);
+                puts_out("Wi-Fi credentials saved to /etc/wifi.conf and wn821n_wifi.sys notified.\n");
+            } else {
+                puts_out("wifi-connect: failed to write /etc/wifi.conf\n");
+            }
+        } else if (scmp(line, "wifi") == 0) {
+            cat_file("/proc/net/dev");
+            cat_file("/proc/bus/usb/devices");
+        } else if (scmp(line, "ps") == 0) {
+            cmd_uptime();
+            cmd_id();
+        } else if (sncmp(line, "sleep ", 6) == 0) {
+            int64_t sec = 0;
+            const char *s = line + 6;
+            while (*s >= '0' && *s <= '9') { sec = sec * 10 + (*s - '0'); s++; }
+            struct { int64_t s, ns; } ts = { sec, 0 };
+            sys4(SYS_nanosleep, (uint64_t)&ts, 0, 0, 0);
+        } else if (sncmp(line, "kill ", 5) == 0) {
+            int64_t pid = 0;
+            const char *s = line + 5;
+            while (*s >= '0' && *s <= '9') { pid = pid * 10 + (*s - '0'); s++; }
+            if (sys4(SYS_kill, (uint64_t)pid, 15 /* SIGTERM */, 0, 0) < 0)
+                puts_out("kill: failed\n");
         } else if (scmp(line, "lsdrv") == 0) {
             cat_file("/proc/modules");
         } else if (scmp(line, "lsusb") == 0) {
