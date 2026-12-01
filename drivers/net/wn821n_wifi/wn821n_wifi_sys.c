@@ -913,6 +913,10 @@ static void rtl_write32(struct wn821n_ctx *ctx, uint16_t reg, uint32_t val) {
     usb_submit_urb_sync(ctx, USB_IPC_OP_CONTROL, 0, RTL_USB_VENQT_WRITE,
                         RTL_USB_VENQT_CMD_REQ, reg, RTL_USB_VENQT_CMD_IDX, &val, 4, 50000);
 }
+static int rtl_write32_check(struct wn821n_ctx *ctx, uint16_t reg, uint32_t val) {
+    return usb_submit_urb_sync(ctx, USB_IPC_OP_CONTROL, 0, RTL_USB_VENQT_WRITE,
+                               RTL_USB_VENQT_CMD_REQ, reg, RTL_USB_VENQT_CMD_IDX, &val, 4, 50000);
+}
 
 /* ======================================================================
  * Hardware power-on & firmware load (RTL8192EU/CU)
@@ -940,28 +944,71 @@ static void rtl8192_send_mgmt_assoc(struct wn821n_ctx *ctx, const char *ssid) {
     drv_log("wn821n_wifi.sys", "Sent 802.11 Association Request for configured SSID");
 }
 static void rtl8192_hw_init(struct wn821n_ctx *ctx) {
+    drv_log("wn821n_wifi.sys", "hw_init: start");
+
+    drv_log("wn821n_wifi.sys", "hw_init: FSMCO");
     uint32_t fsm = rtl_read32(ctx, REG_APS_FSMCO);
     rtl_write32(ctx, REG_APS_FSMCO, fsm | (1U << 8));
     drv_sleep_ms(5);
 
+    drv_log("wn821n_wifi.sys", "hw_init: SYS_FUNC_EN");
     uint16_t fn = rtl_read16(ctx, REG_SYS_FUNC_EN);
     rtl_write16(ctx, REG_SYS_FUNC_EN, fn | (1U << 10) | (1U << 11) | (1U << 13) | 0x03U);
 
     if (ctx->chip == CHIP_RTL8192EU && rtl8192eu_fw_len > 32U) {
+        drv_log("wn821n_wifi.sys", "hw_init: firmware load start");
         rtl_write8(ctx, REG_MCUFWDL, 0x01U);
         const uint8_t *fw_body = rtl8192eu_fw + 32U;
         uint32_t fw_sz = rtl8192eu_fw_len - 32U;
+        int failed = 0;
         for (uint32_t off = 0; off < fw_sz && off < 0x7000U; off += 4U) {
             uint32_t w = (uint32_t)fw_body[off]
                        | ((off + 1 < fw_sz ? (uint32_t)fw_body[off + 1] : 0U) << 8)
                        | ((off + 2 < fw_sz ? (uint32_t)fw_body[off + 2] : 0U) << 16)
                        | ((off + 3 < fw_sz ? (uint32_t)fw_body[off + 3] : 0U) << 24);
-            rtl_write32(ctx, (uint16_t)(0x1000U + off), w);
+            if (rtl_write32_check(ctx, (uint16_t)(0x1000U + off), w) != 0) {
+                /* build progress message manually */
+                char msg[64]; int m = 0;
+                const char *p = "hw_init: firmware write FAILED at off=";
+                while (*p && m < (int)sizeof(msg) - 1) msg[m++] = *p++;
+                char hx[5]; int h = 0;
+                uint32_t v = off;
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 28) & 0xF]);
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 24) & 0xF]);
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 20) & 0xF]);
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 16) & 0xF]);
+                for (int i = 0; i < h && m < (int)sizeof(msg) - 1; i++) msg[m++] = hx[i];
+                msg[m] = 0;
+                drv_log("wn821n_wifi.sys", msg);
+                failed = 1;
+                break;
+            }
+            if ((off & 0xFFFU) == 0) {
+                /* progress every 4096 bytes */
+                char msg[64]; int m = 0;
+                const char *p = "hw_init: firmware progress off=";
+                while (*p && m < (int)sizeof(msg) - 1) msg[m++] = *p++;
+                char hx[5]; int h = 0;
+                uint32_t v = off;
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 28) & 0xF]);
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 24) & 0xF]);
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 20) & 0xF]);
+                hx[h++] = (char)("0123456789ABCDEF"[(v >> 16) & 0xF]);
+                for (int i = 0; i < h && m < (int)sizeof(msg) - 1; i++) msg[m++] = hx[i];
+                msg[m] = 0;
+                drv_log("wn821n_wifi.sys", msg);
+            }
+        }
+        if (failed) {
+            drv_log("wn821n_wifi.sys", "hw_init: firmware load FAILED, aborting");
+            return;
         }
         rtl_write8(ctx, REG_MCUFWDL, 0x05U);
         drv_sleep_ms(20);
+        drv_log("wn821n_wifi.sys", "hw_init: firmware load done");
     }
 
+    drv_log("wn821n_wifi.sys", "hw_init: MAC read");
     /* factory MAC from EFUSE-backed REG_MACID */
     bool valid_mac = false; int nz=0, nf=0;
     for (int i=0;i<6;i++) {
@@ -976,10 +1023,12 @@ static void rtl8192_hw_init(struct wn821n_ctx *ctx) {
         for (int i=0;i<6;i++) rtl_write8(ctx, (uint16_t)(REG_MACID+i), ctx->mac[i]);
     }
 
+    drv_log("wn821n_wifi.sys", "hw_init: registers");
     rtl_write16(ctx, REG_CR, 0x02FFU);
     rtl_write8(ctx, REG_MSR, 0x02U);
     rtl_write32(ctx, REG_RCR, 0x000060CEU);
     rtl_write16(ctx, REG_RXFLTMAP2, 0xFFFFU);
+    drv_log("wn821n_wifi.sys", "hw_init: done");
 }
 
 /* ======================================================================
