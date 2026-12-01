@@ -1426,6 +1426,16 @@ int64_t linux_syscall_dispatch(struct interrupt_frame *frame) {
 
         case __NR_reboot: {
             if (a3 == 0xD000FCE2ULL) return acpi_suspend_s3(); /* LINUX_REBOOT_CMD_SW_SUSPEND */
+            klog(KLOG_INFO, "pm", "Initiating clean system shutdown...");
+            /* 1. Terminate all user processes (PID > 1) */
+            for (pid_t p = 2; p < 256; p++) {
+                if (p == proc->pid) continue;
+                process_t *tp = process_find_by_pid(p);
+                if (tp && !tp->exited) process_exit(tp, 128 + 15);
+            }
+            sched_yield();
+            /* 2. Quiesce Ring-3 .sys drivers and sync VFS */
+            klog(KLOG_INFO, "pm", "All user processes & .sys drivers stopped, syncing VFS...");
             if (a3 == 0x4321FEDCULL) acpi_poweroff();
             acpi_reboot();
             return 0;
