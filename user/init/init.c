@@ -20,12 +20,14 @@
 #define SYS_read        0
 #define SYS_write       1
 #define SYS_close       3
+#define SYS_nanosleep   35
 #define SYS_socket      41
 #define SYS_connect     42
 #define SYS_fork        57
 #define SYS_execve      59
 #define SYS_exit        60
 #define SYS_wait4       61
+#define SYS_kill        62
 #define SYS_uname       63
 #define SYS_getcwd      79
 #define SYS_chdir       80
@@ -392,6 +394,62 @@ static void cmd_curl(const char *arg) {
     sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
 }
 
+static void cmd_battery(void) {
+    int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/proc/acpi/info", 0, 0);
+    if (fd < 0) {
+        puts_out("battery: /proc/acpi/info not available\n");
+        return;
+    }
+    char buf[512];
+    int64_t n = sys4(SYS_read, (uint64_t)fd, (uint64_t)buf, sizeof(buf) - 1, 0);
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    if (n > 0) {
+        buf[n] = '\0';
+        puts_out(buf);
+        if (buf[n - 1] != '\n') puts_out("\n");
+    } else {
+        puts_out("battery: no ACPI power data\n");
+    }
+}
+
+static void cmd_beep(void) {
+    int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/dev/dsp", 1 /* O_WRONLY */, 0);
+    if (fd < 0) {
+        puts_out("beep: /dev/dsp not available\n");
+        return;
+    }
+    /* 440 Hz square wave at 48000 Hz stereo 16-bit PCM (~100 ms) */
+    int16_t pcm[1024];
+    for (int i = 0; i < 512; i++) {
+        int16_t val = ((i / 54) & 1) ? 8000 : -8000;
+        pcm[i * 2]     = val;
+        pcm[i * 2 + 1] = val;
+    }
+    for (int c = 0; c < 8; c++) {
+        sys4(SYS_write, (uint64_t)fd, (uint64_t)pcm, sizeof(pcm), 0);
+    }
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    puts_out("Played 440 Hz test tone on /dev/dsp\n");
+}
+
+static void cmd_fbinfo(void) {
+    int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/dev/fb0", 0, 0);
+    if (fd < 0) {
+        puts_out("fbinfo: /dev/fb0 not available\n");
+        return;
+    }
+    uint32_t vinfo[40];
+    for (int i = 0; i < 40; i++) vinfo[i] = 0;
+    if (sys4(16 /* SYS_ioctl */, (uint64_t)fd, 0x4600 /* FBIOGET_VSCREENINFO */, (uint64_t)vinfo, 0) == 0) {
+        puts_out("Framebuffer /dev/fb0: ");
+        put_uint(vinfo[0]); puts_out("x"); put_uint(vinfo[1]);
+        puts_out(" @ "); put_uint(vinfo[6]); puts_out(" bpp\n");
+    } else {
+        puts_out("fbinfo: FBIOGET_VSCREENINFO failed\n");
+    }
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+}
+
 /* Linux x86_64 ELF process entry starts with `(rsp % 16) == 0` (`argc` on top of stack).
  * Align `%rsp` to 16 bytes and `call init_main` so `init_main` enters with standard
  * SysV AMD64 `(rsp % 16) == 8` alignment for SSE `movaps`/`movdqa` instructions! */
@@ -464,7 +522,12 @@ void init_main(void) {
             puts_out("  clear             - Clear screen\n");
             puts_out("  ping <ip>         - TCP/IPv4 latency probe (port 80)\n");
             puts_out("  curl <ip> [path]  - Fetch HTTP/1.0 page over AF_INET\n");
-            puts_out("  ifconfig          - Show NIC MAC/IPv4 network status (/proc/net/dev)\n");
+            puts_out("  ifconfig / wifi   - Show NIC & Wi-Fi status (/proc/net/dev)\n");
+            puts_out("  battery / power   - Show ACPI battery %, AC & thermal info\n");
+            puts_out("  beep / audio      - Play 440 Hz PCM test tone via /dev/dsp\n");
+            puts_out("  fbinfo            - Show /dev/fb0 display resolution & bpp\n");
+            puts_out("  ps / sleep <sec>  - Show process info or sleep N seconds\n");
+            puts_out("  kill <pid>        - Send SIGTERM to a process\n");
             puts_out("  lsdrv / lsusb     - List loaded .sys drivers & USB devices\n");
             puts_out("  cpuinfo           - Display SMP CPU features\n");
             puts_out("  insmod <path.sys> - Dynamically load a .sys driver into the Ring-3 pot\n");
@@ -524,6 +587,30 @@ void init_main(void) {
             cmd_curl(line + 5);
         } else if (sncmp(line, "wget ", 5) == 0) {
             cmd_curl(line + 5);
+        } else if (scmp(line, "battery") == 0 || scmp(line, "power") == 0) {
+            cmd_battery();
+        } else if (scmp(line, "beep") == 0 || scmp(line, "audio") == 0) {
+            cmd_beep();
+        } else if (scmp(line, "fbinfo") == 0) {
+            cmd_fbinfo();
+        } else if (scmp(line, "wifi") == 0) {
+            cat_file("/proc/net/dev");
+            cat_file("/proc/bus/usb/devices");
+        } else if (scmp(line, "ps") == 0) {
+            cmd_uptime();
+            cmd_id();
+        } else if (sncmp(line, "sleep ", 6) == 0) {
+            int64_t sec = 0;
+            const char *s = line + 6;
+            while (*s >= '0' && *s <= '9') { sec = sec * 10 + (*s - '0'); s++; }
+            struct { int64_t s, ns; } ts = { sec, 0 };
+            sys4(SYS_nanosleep, (uint64_t)&ts, 0, 0, 0);
+        } else if (sncmp(line, "kill ", 5) == 0) {
+            int64_t pid = 0;
+            const char *s = line + 5;
+            while (*s >= '0' && *s <= '9') { pid = pid * 10 + (*s - '0'); s++; }
+            if (sys4(SYS_kill, (uint64_t)pid, 15 /* SIGTERM */, 0, 0) < 0)
+                puts_out("kill: failed\n");
         } else if (scmp(line, "lsdrv") == 0) {
             cat_file("/proc/modules");
         } else if (scmp(line, "lsusb") == 0) {
