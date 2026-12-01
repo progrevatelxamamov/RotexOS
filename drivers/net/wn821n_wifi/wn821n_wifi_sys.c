@@ -585,24 +585,27 @@ static void wn_ccm_build_aad(const uint8_t *wh, uint16_t hdr_len, uint8_t auth[3
     if ((fc0 & 0x0CU) == FC_TYPE_DATA) fc0 &= ~0xF0U;
     /* mask retry / pwr-mgt / more-data */
     fc1 &= ~(0x08U | 0x04U | 0x02U);
-    uint8_t *aad = auth + 2;   /* auth[0..1] = l(a) filled later */
+    wn_memset(auth, 0, 32);           /* zero-pad AAD to 32 bytes (2 CCM blocks) */
+    uint8_t *aad = auth + 2;          /* auth[0..1] = l(a) filled later */
     *aad++ = fc0;
     *aad++ = fc1;
-    wn_memcpy(aad, wh + 2, 18);        /* addr1(6) + addr2(6) + addr3(6) */
-    aad += 18;
-    *aad++ = wh[20] & ~0xF0U;         /* seq[0] high nibble */
-    *aad++ = 0;
-    if (hdr_len >= 30) {               /* addr4 present */
-        wn_memcpy(aad, wh + 24, 6); aad += 6;
+    /* duration(2) + addr1(6) + addr2(6) + addr3(6) = wh[2..21] */
+    wn_memcpy(aad, wh + 2, 20); aad += 20;
+    /* seq control: zero the 12-bit sequence number, keep 4-bit fragment number */
+    *aad++ = 0;                       /* wh[22]: seq high byte -> 0 */
+    *aad++ = wh[23] & 0x0FU;          /* wh[23]: keep fragment number */
+    /* QoS control (wh[24..25]) when present */
+    if (hdr_len >= 26 && (wh[0] & 0x80U)) {
+        *aad++ = wh[24] & 0x0FU;     /* TID */
+        *aad++ = wh[25];
     }
-    if (hdr_len >= 26 && (wh[0] & 0x80U)) { /* QoS: TID + 0 */
-        *aad++ = wh[22] & 0x0FU;
-        *aad++ = 0;
+    /* addr4 (wh[24..29]) for 4-address frames */
+    if (hdr_len >= 30) {
+        wn_memcpy(aad, wh + 24, 6); aad += 6;
     }
     size_t la = (size_t)(aad - (auth + 2));
     auth[0] = (uint8_t)(la >> 8);
     auth[1] = (uint8_t)(la & 0xFF);
-    wn_memset(aad, 0, 30 - la);       /* zero-pad AAD to 30 bytes */
 }
 static void wn_ccm_encrypt(struct wn_aes_ctx *aes, const uint8_t nonce[13],
                            const uint8_t *wh, uint16_t hdr_len,
