@@ -55,6 +55,7 @@
 #define AT_FDCWD        (-100)
 #define AF_INET         2
 #define SOCK_STREAM     1
+#define SOCK_DGRAM      2
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
 
@@ -330,10 +331,60 @@ static void cmd_df(void) {
     puts_out("       /\n");
 }
 
+static bool resolve_host(const char *host, uint8_t out_ip[4]) {
+    if (parse_ipv4(host, out_ip)) return true;
+
+    /* Build minimal DNS A-record query to 8.8.8.8:53 */
+    uint8_t pkt[128];
+    for (int i = 0; i < 128; i++) pkt[i] = 0;
+    pkt[0] = 0x12; pkt[1] = 0x34; /* Transaction ID */
+    pkt[2] = 0x01; pkt[3] = 0x00; /* Standard query, recursion desired */
+    pkt[5] = 0x01;                /* QDCOUNT = 1 */
+
+    int pos = 12;
+    const char *p = host;
+    while (*p && *p != ' ' && *p != '/' && pos < 100) {
+        int lpos = pos++;
+        int cnt = 0;
+        while (*p && *p != '.' && *p != ' ' && *p != '/' && pos < 110) {
+            pkt[pos++] = (uint8_t)*p++;
+            cnt++;
+        }
+        pkt[lpos] = (uint8_t)cnt;
+        if (*p == '.') p++;
+    }
+    pkt[pos++] = 0;          /* Root label */
+    pkt[pos++] = 0; pkt[pos++] = 1; /* QTYPE = A */
+    pkt[pos++] = 0; pkt[pos++] = 1; /* QCLASS = IN */
+
+    struct { uint16_t family; uint16_t port; uint8_t addr[4]; uint8_t zero[8]; } sa = {
+        AF_INET, 0x3500 /* port 53 big-endian */, {8, 8, 8, 8}, {0}
+    };
+    int64_t fd = sys4(SYS_socket, AF_INET, SOCK_DGRAM, 0, 0);
+    if (fd < 0) return false;
+    if (sys4(SYS_connect, (uint64_t)fd, (uint64_t)&sa, sizeof(sa), 0) < 0) {
+        sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+        return false;
+    }
+    sys4(SYS_write, (uint64_t)fd, (uint64_t)pkt, (uint64_t)pos, 0);
+    uint8_t resp[256];
+    int64_t n = sys4(SYS_read, (uint64_t)fd, (uint64_t)resp, sizeof(resp), 0);
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    if (n >= 16 && (resp[7] > 0 || resp[6] > 0)) {
+        /* Last 4 bytes of a simple A-record response hold the IPv4 address */
+        out_ip[0] = resp[n - 4];
+        out_ip[1] = resp[n - 3];
+        out_ip[2] = resp[n - 2];
+        out_ip[3] = resp[n - 1];
+        return true;
+    }
+    return false;
+}
+
 static void cmd_ping(const char *ip_str) {
     uint8_t ip[4];
-    if (!parse_ipv4(ip_str, ip)) {
-        puts_out("ping: usage: ping <a.b.c.d>\n");
+    if (!resolve_host(ip_str, ip)) {
+        puts_out("ping: cannot resolve "); puts_out(ip_str); puts_out("\n");
         return;
     }
     struct { uint16_t family; uint16_t port; uint8_t addr[4]; uint8_t zero[8]; } sa = {
@@ -357,8 +408,15 @@ static void cmd_ping(const char *ip_str) {
 
 static void cmd_curl(const char *arg) {
     uint8_t ip[4];
-    if (!parse_ipv4(arg, ip)) {
-        puts_out("curl: usage: curl <a.b.c.d> [path]\n");
+    char host[128];
+    int hi = 0;
+    while (arg[hi] && arg[hi] != ' ' && arg[hi] != '/' && hi < 127) {
+        host[hi] = arg[hi];
+        hi++;
+    }
+    host[hi] = '\0';
+    if (!resolve_host(host, ip)) {
+        puts_out("curl: cannot resolve "); puts_out(host); puts_out("\n");
         return;
     }
     const char *path = "/";
@@ -523,6 +581,7 @@ void init_main(void) {
             puts_out("  ping <ip>         - TCP/IPv4 latency probe (port 80)\n");
             puts_out("  curl <ip> [path]  - Fetch HTTP/1.0 page over AF_INET\n");
             puts_out("  ifconfig / wifi   - Show NIC & Wi-Fi status (/proc/net/dev)\n");
+            puts_out("  wifi-connect <s> [p] - Connect Wi-Fi to SSID with optional password\n");
             puts_out("  battery / power   - Show ACPI battery %, AC & thermal info\n");
             puts_out("  beep / audio      - Play 440 Hz PCM test tone via /dev/dsp\n");
             puts_out("  fbinfo            - Show /dev/fb0 display resolution & bpp\n");
@@ -593,6 +652,18 @@ void init_main(void) {
             cmd_beep();
         } else if (scmp(line, "fbinfo") == 0) {
             cmd_fbinfo();
+        } else if (sncmp(line, "wifi-connect ", 13) == 0) {
+            const char *args = line + 13;
+            int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)"/etc/wifi.conf", 01101 /* O_CREAT|O_WRONLY|O_TRUNC */, 0644);
+            if (fd >= 0) {
+                sys4(SYS_write, (uint64_t)fd, (uint64_t)args, slen(args), 0);
+                sys4(SYS_write, (uint64_t)fd, (uint64_t)"\n", 1, 0);
+                sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+                sys4(SYS_ROTEX_LOAD_SYS, (uint64_t)"/drivers/wn821n_wifi.sys", 0, 0, 0);
+                puts_out("Wi-Fi credentials saved to /etc/wifi.conf and wn821n_wifi.sys notified.\n");
+            } else {
+                puts_out("wifi-connect: failed to write /etc/wifi.conf\n");
+            }
         } else if (scmp(line, "wifi") == 0) {
             cat_file("/proc/net/dev");
             cat_file("/proc/bus/usb/devices");
