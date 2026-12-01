@@ -345,7 +345,8 @@ int wn821n_driver_main(void) {
 
                 /* Also match USB CDC-ECM / Android RNDIS Smartphone Tethering! */
                 if (chip == CHIP_NONE &&
-                    (d->dev_class == 0x02 || d->dev_class == 0x0A || d->dev_class == 0xE0)) {
+                    (d->dev_class == 0x02 || d->dev_class == 0x0A ||
+                     (d->dev_class == 0xE0 && d->dev_subclass == 0x01 && d->dev_protocol == 0x03))) {
                     chip = CHIP_USB_CDC_RNDIS;
                     model_name = "USB CDC-ECM / RNDIS Smartphone Network Adapter";
                 }
