@@ -20,21 +20,41 @@
 #define SYS_read        0
 #define SYS_write       1
 #define SYS_close       3
+#define SYS_socket      41
+#define SYS_connect     42
 #define SYS_fork        57
 #define SYS_execve      59
 #define SYS_exit        60
 #define SYS_wait4       61
 #define SYS_uname       63
+#define SYS_getcwd      79
 #define SYS_chdir       80
+#define SYS_rename      82
 #define SYS_mkdir       83
+#define SYS_rmdir       84
+#define SYS_unlink      87
 #define SYS_chmod       90
+#define SYS_sysinfo     99
+#define SYS_getuid      102
+#define SYS_getgid      104
+#define SYS_geteuid     107
+#define SYS_getegid     108
+#define SYS_getpid      39
+#define SYS_getppid     110
+#define SYS_statfs      137
 #define SYS_chroot      161
 #define SYS_reboot      169
+#define SYS_sethostname 170
 #define SYS_getdents64  217
+#define SYS_clock_gettime 228
 #define SYS_openat      257
 #define SYS_ROTEX_LOAD_SYS 0x100A
 
 #define AT_FDCWD        (-100)
+#define AF_INET         2
+#define SOCK_STREAM     1
+#define CLOCK_REALTIME  0
+#define CLOCK_MONOTONIC 1
 
 static inline int64_t sys4(uint64_t nr, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     int64_t ret;
@@ -178,6 +198,200 @@ static void try_handoff_arch_linux(bool launch_plasma_directly) {
     }
 }
 
+static void put_uint(uint64_t v) {
+    char buf[24];
+    int i = 0;
+    if (v == 0) { puts_out("0"); return; }
+    while (v > 0) { buf[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i > 0) sys4(SYS_write, 1, (uint64_t)&buf[--i], 1, 0);
+}
+
+static void put_2d(uint64_t v) {
+    char b[2] = { (char)('0' + (v / 10) % 10), (char)('0' + (v % 10)) };
+    sys4(SYS_write, 1, (uint64_t)b, 2, 0);
+}
+
+static bool parse_ipv4(const char *s, uint8_t out[4]) {
+    for (int i = 0; i < 4; i++) {
+        uint32_t val = 0;
+        if (*s < '0' || *s > '9') return false;
+        while (*s >= '0' && *s <= '9') { val = val * 10 + (uint32_t)(*s - '0'); s++; }
+        if (val > 255) return false;
+        out[i] = (uint8_t)val;
+        if (i < 3) {
+            if (*s != '.') return false;
+            s++;
+        }
+    }
+    return (*s == '\0' || *s == ' ' || *s == ':');
+}
+
+static void cmd_date(void) {
+    struct { int64_t sec; int64_t nsec; } ts = {0, 0};
+    if (sys4(SYS_clock_gettime, CLOCK_REALTIME, (uint64_t)&ts, 0, 0) < 0) {
+        puts_out("date: clock_gettime failed\n");
+        return;
+    }
+    int64_t days = ts.sec / 86400;
+    int64_t rem  = ts.sec % 86400;
+    if (rem < 0) { rem += 86400; days--; }
+    uint64_t hh = (uint64_t)(rem / 3600);
+    uint64_t mm = (uint64_t)((rem % 3600) / 60);
+    uint64_t ss = (uint64_t)(rem % 60);
+
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    uint64_t doe = (uint64_t)(z - era * 146097);
+    uint64_t yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    int64_t y = (int64_t)yoe + era * 400;
+    uint64_t doy = doe - (365*yoe + yoe/4 - yoe/100);
+    uint64_t mp = (5*doy + 2) / 153;
+    uint64_t d = doy - (153*mp + 2)/5 + 1;
+    uint64_t m = mp + (mp < 10 ? 3 : -9);
+    y += (m <= 2);
+
+    put_uint((uint64_t)y); puts_out("-"); put_2d(m); puts_out("-"); put_2d(d);
+    puts_out(" "); put_2d(hh); puts_out(":"); put_2d(mm); puts_out(":"); put_2d(ss);
+    puts_out(" UTC\n");
+}
+
+static void cmd_uptime(void) {
+    struct {
+        int64_t uptime;
+        uint64_t loads[3];
+        uint64_t totalram, freeram, sharedram, bufferram;
+        uint64_t totalswap, freeswap;
+        uint16_t procs, pad;
+        uint64_t totalhigh, freehigh;
+        uint32_t mem_unit;
+        char _f[8];
+    } si;
+    if (sys4(SYS_sysinfo, (uint64_t)&si, 0, 0, 0) < 0) {
+        puts_out("uptime: sysinfo failed\n");
+        return;
+    }
+    uint64_t up = (uint64_t)si.uptime;
+    puts_out("up ");
+    put_uint(up / 3600); puts_out("h ");
+    put_uint((up % 3600) / 60); puts_out("m ");
+    put_uint(up % 60); puts_out("s, procs=");
+    put_uint(si.procs);
+    puts_out(", free=");
+    put_uint((si.freeram * si.mem_unit) / (1024 * 1024));
+    puts_out("/");
+    put_uint((si.totalram * si.mem_unit) / (1024 * 1024));
+    puts_out(" MB\n");
+}
+
+static void cmd_uname(bool all) {
+    struct {
+        char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65];
+    } uts;
+    if (sys4(SYS_uname, (uint64_t)&uts, 0, 0, 0) < 0) return;
+    puts_out(uts.sysname);
+    if (all) {
+        puts_out(" "); puts_out(uts.nodename);
+        puts_out(" "); puts_out(uts.release);
+        puts_out(" "); puts_out(uts.version);
+        puts_out(" "); puts_out(uts.machine);
+    }
+    puts_out("\n");
+}
+
+static void cmd_id(void) {
+    puts_out("uid="); put_uint((uint64_t)sys4(SYS_getuid, 0, 0, 0, 0));
+    puts_out(" euid="); put_uint((uint64_t)sys4(SYS_geteuid, 0, 0, 0, 0));
+    puts_out(" gid="); put_uint((uint64_t)sys4(SYS_getgid, 0, 0, 0, 0));
+    puts_out(" egid="); put_uint((uint64_t)sys4(SYS_getegid, 0, 0, 0, 0));
+    puts_out(" pid="); put_uint((uint64_t)sys4(SYS_getpid, 0, 0, 0, 0));
+    puts_out(" ppid="); put_uint((uint64_t)sys4(SYS_getppid, 0, 0, 0, 0));
+    puts_out("\n");
+}
+
+static void cmd_df(void) {
+    struct {
+        int64_t f_type, f_bsize;
+        uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+        int32_t f_fsid[2];
+        int64_t f_namelen, f_frsize, f_flags, f_spare[4];
+    } sfs;
+    if (sys4(SYS_statfs, (uint64_t)"/", (uint64_t)&sfs, 0, 0) < 0) {
+        puts_out("df: statfs failed\n");
+        return;
+    }
+    uint64_t total_kb = (sfs.f_blocks * (uint64_t)sfs.f_bsize) / 1024;
+    uint64_t free_kb  = (sfs.f_bfree * (uint64_t)sfs.f_bsize) / 1024;
+    puts_out("Filesystem   Total(KB)   Used(KB)   Avail(KB)   Mounted on\n");
+    puts_out("rotex-vfs    "); put_uint(total_kb);
+    puts_out("      "); put_uint(total_kb - free_kb);
+    puts_out("      "); put_uint(free_kb);
+    puts_out("       /\n");
+}
+
+static void cmd_ping(const char *ip_str) {
+    uint8_t ip[4];
+    if (!parse_ipv4(ip_str, ip)) {
+        puts_out("ping: usage: ping <a.b.c.d>\n");
+        return;
+    }
+    struct { uint16_t family; uint16_t port; uint8_t addr[4]; uint8_t zero[8]; } sa = {
+        AF_INET, 0x5000 /* port 80 big-endian */, {ip[0], ip[1], ip[2], ip[3]}, {0}
+    };
+    struct { int64_t s, ns; } t0 = {0,0}, t1 = {0,0};
+    sys4(SYS_clock_gettime, CLOCK_MONOTONIC, (uint64_t)&t0, 0, 0);
+    int64_t fd = sys4(SYS_socket, AF_INET, SOCK_STREAM, 0, 0);
+    if (fd < 0) { puts_out("ping: socket() failed\n"); return; }
+    int64_t rc = sys4(SYS_connect, (uint64_t)fd, (uint64_t)&sa, sizeof(sa), 0);
+    sys4(SYS_clock_gettime, CLOCK_MONOTONIC, (uint64_t)&t1, 0, 0);
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+    uint64_t ms = (uint64_t)((t1.s - t0.s) * 1000 + (t1.ns - t0.ns) / 1000000);
+    if (rc == 0) {
+        puts_out("64 bytes from "); puts_out(ip_str);
+        puts_out(": tcp_port=80 time="); put_uint(ms); puts_out(" ms\n");
+    } else {
+        puts_out("ping: connect to "); puts_out(ip_str); puts_out(":80 failed\n");
+    }
+}
+
+static void cmd_curl(const char *arg) {
+    uint8_t ip[4];
+    if (!parse_ipv4(arg, ip)) {
+        puts_out("curl: usage: curl <a.b.c.d> [path]\n");
+        return;
+    }
+    const char *path = "/";
+    const char *p = arg;
+    while (*p && *p != ' ') p++;
+    if (*p == ' ') { while (*p == ' ') p++; if (*p) path = p; }
+
+    struct { uint16_t family; uint16_t port; uint8_t addr[4]; uint8_t zero[8]; } sa = {
+        AF_INET, 0x5000, {ip[0], ip[1], ip[2], ip[3]}, {0}
+    };
+    int64_t fd = sys4(SYS_socket, AF_INET, SOCK_STREAM, 0, 0);
+    if (fd < 0) { puts_out("curl: socket() failed\n"); return; }
+    if (sys4(SYS_connect, (uint64_t)fd, (uint64_t)&sa, sizeof(sa), 0) < 0) {
+        puts_out("curl: connect failed\n");
+        sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+        return;
+    }
+    char req[256];
+    size_t pos = 0;
+    const char *h1 = "GET ";
+    for (int i = 0; h1[i]; i++) req[pos++] = h1[i];
+    for (int i = 0; path[i] && pos < 200; i++) req[pos++] = path[i];
+    const char *h2 = " HTTP/1.0\r\nHost: rotexos\r\n\r\n";
+    for (int i = 0; h2[i]; i++) req[pos++] = h2[i];
+    sys4(SYS_write, (uint64_t)fd, (uint64_t)req, pos, 0);
+
+    char buf[512];
+    int64_t n;
+    while ((n = sys4(SYS_read, (uint64_t)fd, (uint64_t)buf, sizeof(buf), 0)) > 0) {
+        sys4(SYS_write, 1, (uint64_t)buf, (uint64_t)n, 0);
+    }
+    puts_out("\n");
+    sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+}
+
 /* Linux x86_64 ELF process entry starts with `(rsp % 16) == 0` (`argc` on top of stack).
  * Align `%rsp` to 16 bytes and `call init_main` so `init_main` enters with standard
  * SysV AMD64 `(rsp % 16) == 8` alignment for SSE `movaps`/`movdqa` instructions! */
@@ -235,16 +449,81 @@ void init_main(void) {
 
         if (scmp(line, "help") == 0) {
             puts_out("Built-in Ring-3 commands:\n");
-            puts_out("  lsdrv             - List loaded Ring-3 .sys hardware drivers (/proc/modules)\n");
-            puts_out("  lsusb             - List enumerated USB buses & devices (/proc/bus/usb/devices)\n");
+            puts_out("  date              - Show current UTC date & time (clock_gettime)\n");
+            puts_out("  uptime / free     - Show system uptime, processes & memory (sysinfo)\n");
+            puts_out("  uname [-a]        - Print kernel & machine information\n");
+            puts_out("  hostname [name]   - Get or set system hostname\n");
+            puts_out("  id                - Show uid/gid/pid/ppid\n");
+            puts_out("  pwd / cd <dir>    - Print or change working directory\n");
+            puts_out("  ls [dir] / df     - List directory or show filesystem usage\n");
+            puts_out("  cat <file>        - Print file contents\n");
+            puts_out("  touch <f> / rm <f>- Create or remove a file\n");
+            puts_out("  mkdir <d>/rmdir<d>- Create or remove a directory\n");
+            puts_out("  mv <old> <new>    - Rename/move a file\n");
+            puts_out("  echo <text>       - Print text to console\n");
+            puts_out("  clear             - Clear screen\n");
+            puts_out("  ping <ip>         - TCP/IPv4 latency probe (port 80)\n");
+            puts_out("  curl <ip> [path]  - Fetch HTTP/1.0 page over AF_INET\n");
             puts_out("  ifconfig          - Show NIC MAC/IPv4 network status (/proc/net/dev)\n");
-            puts_out("  cpuinfo           - Display SMP CPU features & Win7-era compatibility\n");
-            puts_out("  ls [path]         - List VFS / Ext4 / devtmpfs directory\n");
-            puts_out("  cat <path>        - Print file contents\n");
+            puts_out("  lsdrv / lsusb     - List loaded .sys drivers & USB devices\n");
+            puts_out("  cpuinfo           - Display SMP CPU features\n");
             puts_out("  insmod <path.sys> - Dynamically load a .sys driver into the Ring-3 pot\n");
-            puts_out("  arch              - Chroot & hand off to Arch Linux (/mnt/arch)\n");
-            puts_out("  plasma            - Launch KDE Plasma 6 (Wayland) on /dev/dri/card0\n");
+            puts_out("  arch / plasma     - Hand off to Arch Linux or KDE Plasma 6\n");
             puts_out("  reboot / poweroff - Hardware ACPI S5 poweroff or reset via uACPI\n");
+        } else if (scmp(line, "date") == 0) {
+            cmd_date();
+        } else if (scmp(line, "uptime") == 0 || scmp(line, "free") == 0) {
+            cmd_uptime();
+        } else if (scmp(line, "uname") == 0) {
+            cmd_uname(false);
+        } else if (scmp(line, "uname -a") == 0) {
+            cmd_uname(true);
+        } else if (scmp(line, "hostname") == 0) {
+            struct { char s[65], n[65], r[65], v[65], m[65], d[65]; } u;
+            if (sys4(SYS_uname, (uint64_t)&u, 0, 0, 0) == 0) { puts_out(u.n); puts_out("\n"); }
+        } else if (sncmp(line, "hostname ", 9) == 0) {
+            sys4(SYS_sethostname, (uint64_t)(line + 9), slen(line + 9), 0, 0);
+        } else if (scmp(line, "id") == 0) {
+            cmd_id();
+        } else if (scmp(line, "pwd") == 0) {
+            char cwd[256];
+            if (sys4(SYS_getcwd, (uint64_t)cwd, sizeof(cwd), 0, 0) >= 0) {
+                puts_out(cwd); puts_out("\n");
+            }
+        } else if (sncmp(line, "cd ", 3) == 0) {
+            if (sys4(SYS_chdir, (uint64_t)(line + 3), 0, 0, 0) < 0) puts_out("cd: failed\n");
+        } else if (scmp(line, "df") == 0) {
+            cmd_df();
+        } else if (sncmp(line, "touch ", 6) == 0) {
+            int64_t fd = sys4(SYS_openat, AT_FDCWD, (uint64_t)(line + 6), 0101 /* O_CREAT|O_WRONLY */, 0644);
+            if (fd >= 0) sys4(SYS_close, (uint64_t)fd, 0, 0, 0);
+            else puts_out("touch: failed\n");
+        } else if (sncmp(line, "rm ", 3) == 0) {
+            if (sys4(SYS_unlink, (uint64_t)(line + 3), 0, 0, 0) < 0) puts_out("rm: failed\n");
+        } else if (sncmp(line, "mkdir ", 6) == 0) {
+            if (sys4(SYS_mkdir, (uint64_t)(line + 6), 0755, 0, 0) < 0) puts_out("mkdir: failed\n");
+        } else if (sncmp(line, "rmdir ", 6) == 0) {
+            if (sys4(SYS_rmdir, (uint64_t)(line + 6), 0, 0, 0) < 0) puts_out("rmdir: failed\n");
+        } else if (sncmp(line, "mv ", 3) == 0) {
+            char *sp = line + 3;
+            while (*sp && *sp != ' ') sp++;
+            if (*sp == ' ') {
+                *sp = '\0';
+                if (sys4(SYS_rename, (uint64_t)(line + 3), (uint64_t)(sp + 1), 0, 0) < 0)
+                    puts_out("mv: failed\n");
+            } else {
+                puts_out("mv: usage: mv <old> <new>\n");
+            }
+        } else if (sncmp(line, "echo ", 5) == 0) {
+            puts_out(line + 5); puts_out("\n");
+        } else if (scmp(line, "clear") == 0) {
+            puts_out("\033[2J\033[H");
+        } else if (sncmp(line, "ping ", 5) == 0) {
+            cmd_ping(line + 5);
+        } else if (sncmp(line, "curl ", 5) == 0) {
+            cmd_curl(line + 5);
+        } else if (sncmp(line, "wget ", 5) == 0) {
+            cmd_curl(line + 5);
         } else if (scmp(line, "lsdrv") == 0) {
             cat_file("/proc/modules");
         } else if (scmp(line, "lsusb") == 0) {
