@@ -194,7 +194,7 @@ static void rtl8192_send_mgmt_assoc(struct wn821n_ctx *ctx, const char *ssid) {
     w[26] = 0x0A; w[27] = 0x00;
     w[28] = 0x00; w[29] = (uint8_t)slen;
     for (size_t i = 0; i < slen; i++) w[30 + i] = (uint8_t)ssid[i];
-    usb_submit_urb_sync(ctx, USB_IPC_OP_BULK_OUT, ctx->ep_bulk_out, 0, 0, 0, 0, (uint16_t)(24 + pkt_len), frame, NULL);
+    usb_submit_urb_sync(ctx, USB_IPC_OP_BULK_OUT, ctx->ep_bulk_out, 0, 0, 0, 0, frame, (uint32_t)(24 + pkt_len), 50000);
     drv_log("wn821n_wifi.sys", "Sent 802.11 Association Request for configured SSID");
 }
 
