@@ -1147,8 +1147,9 @@ static int wn_send_eapol_key(struct wn821n_ctx *ctx, uint16_t key_info,
      * field, i.e. body+8, through end of key data, with MIC zeroed. */
     size_t mic_off = 8; /* EAPOL version is at body+8 */
     uint8_t mic[16];
-    /* key MIC field location: after reserved(8) -> body offset: 8(LLC/SNAP)+4(eapol hdr)+2+2+2+8+32+16+8+8 */
-    size_t mic_pos = 8 + 4 + 2 + 2 + 2 + 8 + 32 + 16 + 8 + 8;
+    /* key MIC field location: after reserved(8) -> body offset:
+     * 8(LLC/SNAP)+4(eapol hdr)+1(desc)+2(keyinfo)+2(keylen)+8(replay)+32(nonce)+16(IV)+8(RSC)+8(resv) = 89 */
+    size_t mic_pos = 8 + 4 + 1 + 2 + 2 + 8 + 32 + 16 + 8 + 8;
     wn_eapol_mic(ctx, body + mic_off, (size_t)(bl - mic_off), mic);
     wn_memcpy(body + mic_pos, mic, 16);
 
@@ -1446,7 +1447,7 @@ static int wn_encrypt_mpdu(struct wn821n_ctx *ctx, uint8_t *wh, uint16_t hdr_len
         /* 13-byte CCM nonce: [TID@0] || [A2@1..6] || [PN@7..12, BE] */
         uint8_t nonce[13];
         nonce[0] = 0;                         /* TID/priority (non-QoS) */
-        wn_memcpy(nonce + 1, wh + 8, 6);      /* A2 = transmitter addr */
+        wn_memcpy(nonce + 1, wh + 10, 6);     /* A2 = transmitter addr (offset 10) */
         /* PN big-endian (ctx->pn is stored LE) */
         nonce[7]  = ctx->pn[5];
         nonce[8]  = ctx->pn[4];
@@ -1494,8 +1495,8 @@ static int wn_encrypt_mpdu(struct wn821n_ctx *ctx, uint8_t *wh, uint16_t hdr_len
 
         /* Michael MIC over pseudo-header (DA=addr3, SA=addr2, 0,0,0,priority) + plain */
         uint8_t pseudo[16];
-        wn_memcpy(pseudo, wh + 14, 6);   /* DA = addr3 (ToDS) */
-        wn_memcpy(pseudo + 6, wh + 8, 6); /* SA = addr2 */
+        wn_memcpy(pseudo, wh + 16, 6);   /* DA = addr3 (ToDS), offset 16 */
+        wn_memcpy(pseudo + 6, wh + 10, 6); /* SA = addr2, offset 10 */
         pseudo[12] = 0; pseudo[13] = 0; pseudo[14] = 0; pseudo[15] = 0;
         uint8_t mtotal = (uint8_t)(16 + plain_len);
         uint8_t micbuf[16 + 1536];
@@ -1505,7 +1506,7 @@ static int wn_encrypt_mpdu(struct wn821n_ctx *ctx, uint8_t *wh, uint16_t hdr_len
 
         /* TKIP mixing -> RC4 key */
         uint16_t TTAK[5];
-        wn_tkip_phase1(TTAK, ctx->tk, wh + 8, iv32);
+        wn_tkip_phase1(TTAK, ctx->tk, wh + 10, iv32);
         uint8_t wepseed[16];
         wn_tkip_phase2(wepseed, ctx->tk, TTAK, iv16);
 
@@ -1600,7 +1601,7 @@ static void wn_rx_frame(struct wn821n_ctx *ctx, int nic_id, const uint8_t *rx, i
         /* 13-byte CCM nonce: [TID@0] || [A2@1..6] || [PN@7..12, BE] */
         uint8_t nonce[13];
         nonce[0] = 0;                         /* TID/priority (non-QoS) */
-        wn_memcpy(nonce + 1, wh + 8, 6);      /* A2 = transmitter addr */
+        wn_memcpy(nonce + 1, wh + 10, 6);     /* A2 = transmitter addr (offset 10) */
         /* PN from CCMP header (LE on wire) -> BE */
         nonce[7]  = body[5];
         nonce[8]  = body[4];
@@ -1634,7 +1635,7 @@ static void wn_rx_frame(struct wn821n_ctx *ctx, int nic_id, const uint8_t *rx, i
 
         /* TKIP mixing -> RC4 key */
         uint16_t TTAK[5];
-        wn_tkip_phase1(TTAK, ctx->tk, wh + 8, iv32);
+        wn_tkip_phase1(TTAK, ctx->tk, wh + 10, iv32);
         uint8_t wepseed[16];
         wn_tkip_phase2(wepseed, ctx->tk, TTAK, iv16);
 
@@ -1651,8 +1652,8 @@ static void wn_rx_frame(struct wn821n_ctx *ctx, int nic_id, const uint8_t *rx, i
         if (icv != ricv) return;
         /* verify Michael MIC (RX key = TK[8..16]) over pseudo-header + plaintext */
         uint8_t pseudo[16];
-        wn_memcpy(pseudo, wh + 10, 6);   /* DA = addr1 (FromDS) */
-        wn_memcpy(pseudo + 6, wh + 16, 6); /* SA = addr3 */
+        wn_memcpy(pseudo, wh + 4, 6);    /* DA = addr1 (FromDS), offset 4 */
+        wn_memcpy(pseudo + 6, wh + 16, 6); /* SA = addr3, offset 16 */
         pseudo[12] = 0; pseudo[13] = 0; pseudo[14] = 0; pseudo[15] = 0;
         uint8_t micbuf[16 + 1536];
         wn_memcpy(micbuf, pseudo, 16);
