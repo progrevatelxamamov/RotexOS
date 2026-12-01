@@ -39,9 +39,21 @@
 #define RTL_USB_VENQT_CMD_IDX       0x00U
 
 /* Key RTL8192EU / RTL8192CU MAC & EFUSE registers */
-#define REG_APS_FSMCO               0x0004U
+#define REG_SYS_ISO_CTRL            0x0000U
 #define REG_SYS_FUNC_EN             0x0002U
+#define REG_APS_FSMCO               0x0004U
+#define REG_SYS_CLKR                0x0008U
+#define REG_8192E_LDOV12            0x0014U
+#define REG_RSV_CTRL                0x001CU
 #define REG_EFUSE_CTRL              0x0030U
+#define REG_EFUSE_TEST              0x0034U
+#define REG_AFE_CTRL4               0x0078U
+#define REG_LDO_SW_CTRL             0x007CU
+#define REG_MCUFWDL                 0x0080U
+#define REG_AFE_PLL_CTRL            0x0094U
+#define REG_EFUSE_ACCESS            0x00CFU
+#define REG_HPON_FSM                0x00ECU
+#define REG_SYS_CFG                 0x00F0U
 #define REG_CR                      0x0100U
 #define REG_MSR                     0x0102U
 #define REG_TRXDMA_CTRL             0x010CU
@@ -50,7 +62,7 @@
 #define REG_RCR                     0x0608U
 #define REG_MACID                   0x0610U
 #define REG_RXFLTMAP2               0x06A4U
-#define REG_MCUFWDL                 0x0080U
+#define REG_FW_START_ADDR           0x1000U
 
 /* 802.11 RTL8192EU USB TX descriptor (40 bytes, little-endian on x86) */
 #define RTL_TXD_LEN                 40U
@@ -913,9 +925,183 @@ static void rtl_write32(struct wn821n_ctx *ctx, uint16_t reg, uint32_t val) {
     usb_submit_urb_sync(ctx, USB_IPC_OP_CONTROL, 0, RTL_USB_VENQT_WRITE,
                         RTL_USB_VENQT_CMD_REQ, reg, RTL_USB_VENQT_CMD_IDX, &val, 4, 50000);
 }
-static int rtl_write32_check(struct wn821n_ctx *ctx, uint16_t reg, uint32_t val) {
-    return usb_submit_urb_sync(ctx, USB_IPC_OP_CONTROL, 0, RTL_USB_VENQT_WRITE,
-                               RTL_USB_VENQT_CMD_REQ, reg, RTL_USB_VENQT_CMD_IDX, &val, 4, 50000);
+static void rtl_udelay(struct wn821n_ctx *ctx, uint32_t us) {
+    (void)ctx;
+    volatile uint32_t i;
+    for (i = 0; i < us * 40; i++) drv_yield();
+}
+static void rtl_w8_set(struct wn821n_ctx *ctx, uint16_t addr, uint8_t bits) {
+    rtl_write8(ctx, addr, (uint8_t)(rtl_read8(ctx, addr) | bits));
+}
+static void rtl_w16_set(struct wn821n_ctx *ctx, uint16_t addr, uint16_t bits) {
+    rtl_write16(ctx, addr, (uint16_t)(rtl_read16(ctx, addr) | bits));
+}
+static void rtl_w16_clr(struct wn821n_ctx *ctx, uint16_t addr, uint16_t bits) {
+    rtl_write16(ctx, addr, (uint16_t)(rtl_read16(ctx, addr) & (uint16_t)~bits));
+}
+static void rtl_w32_set(struct wn821n_ctx *ctx, uint16_t addr, uint32_t bits) {
+    rtl_write32(ctx, addr, rtl_read32(ctx, addr) | bits);
+}
+static void rtl_w32_clr(struct wn821n_ctx *ctx, uint16_t addr, uint32_t bits) {
+    rtl_write32(ctx, addr, rtl_read32(ctx, addr) & ~bits);
+}
+/* writeN: write up to 128 bytes per control transfer (reference-limited chunk) */
+static int rtl_writeN(struct wn821n_ctx *ctx, uint16_t addr, const uint8_t *buf, uint16_t len) {
+    while (len) {
+        uint16_t n = (len > 128) ? 128 : len;
+        if (usb_submit_urb_sync(ctx, USB_IPC_OP_CONTROL, 0, RTL_USB_VENQT_WRITE,
+                                RTL_USB_VENQT_CMD_REQ, addr, RTL_USB_VENQT_CMD_IDX,
+                                (void *)buf, n, 50000) != 0) return -1;
+        addr = (uint16_t)(addr + n);
+        buf += n;
+        len = (uint16_t)(len - n);
+    }
+    return 0;
+}
+static int rtl_efuse_read8(struct wn821n_ctx *ctx, uint16_t offset, uint8_t *data) {
+    rtl_write8(ctx, REG_EFUSE_CTRL + 1, (uint8_t)(offset & 0xff));
+    uint8_t v8 = rtl_read8(ctx, REG_EFUSE_CTRL + 2);
+    v8 &= 0xfc;
+    v8 |= (uint8_t)((offset >> 8) & 0x03);
+    rtl_write8(ctx, REG_EFUSE_CTRL + 2, v8);
+    v8 = rtl_read8(ctx, REG_EFUSE_CTRL + 3);
+    rtl_write8(ctx, REG_EFUSE_CTRL + 3, (uint8_t)(v8 & 0x7f));
+    int i;
+    uint32_t v32 = 0;
+    for (i = 0; i < 500; i++) {
+        v32 = rtl_read32(ctx, REG_EFUSE_CTRL);
+        if (v32 & 0x80000000u) break;
+    }
+    if (i == 500) return -1;
+    rtl_udelay(ctx, 50);
+    v32 = rtl_read32(ctx, REG_EFUSE_CTRL);
+    *data = (uint8_t)(v32 & 0xff);
+    return 0;
+}
+static void rtl_crystal_afe_adjust(struct wn821n_ctx *ctx) {
+    uint8_t v8 = rtl_read8(ctx, REG_AFE_PLL_CTRL);
+    rtl_write8(ctx, REG_AFE_PLL_CTRL, (uint8_t)(v8 & 0xfb));
+    uint32_t v32 = rtl_read32(ctx, REG_AFE_CTRL4);
+    rtl_write32(ctx, REG_AFE_CTRL4, v32 & 0xfffffc7fU);
+    v8 = rtl_read8(ctx, REG_AFE_PLL_CTRL);
+    rtl_write8(ctx, REG_AFE_PLL_CTRL, (uint8_t)(v8 & 0xbf));
+    v32 = rtl_read32(ctx, REG_AFE_CTRL4);
+    rtl_write32(ctx, REG_AFE_CTRL4, v32 & 0xffdfffffU);
+}
+static void rtl_disabled_to_emu(struct wn821n_ctx *ctx) {
+    uint8_t v8 = rtl_read8(ctx, REG_APS_FSMCO + 1);
+    rtl_write8(ctx, REG_APS_FSMCO + 1, (uint8_t)(v8 & (uint8_t)~((1u << 3) | (1u << 4))));
+}
+static int rtl_emu_to_active(struct wn821n_ctx *ctx) {
+    uint8_t v8 = rtl_read8(ctx, REG_APS_FSMCO + 1);
+    rtl_write8(ctx, REG_APS_FSMCO + 1, (uint8_t)(v8 & (uint8_t)~(1u << 7)));
+    v8 = rtl_read8(ctx, REG_APS_FSMCO + 1);
+    rtl_write8(ctx, REG_APS_FSMCO + 1, (uint8_t)(v8 & (uint8_t)~(1u << 2)));
+    v8 = rtl_read8(ctx, REG_APS_FSMCO + 1);
+    rtl_write8(ctx, REG_APS_FSMCO + 1, (uint8_t)(v8 & (uint8_t)~((1u << 3) | (1u << 4))));
+    int count;
+    for (count = 500; count; count--) {
+        if (rtl_read32(ctx, REG_APS_FSMCO) & (1u << 17)) break;
+        rtl_udelay(ctx, 10);
+    }
+    if (!count) return -1;
+    v8 = rtl_read8(ctx, REG_APS_FSMCO + 2);
+    rtl_write8(ctx, REG_APS_FSMCO + 2, (uint8_t)(v8 | (1u << 0)));
+    rtl_w32_set(ctx, REG_APS_FSMCO, (1u << 8));
+    for (count = 500; count; count--) {
+        if (!(rtl_read32(ctx, REG_APS_FSMCO) & (1u << 8))) break;
+        rtl_udelay(ctx, 10);
+    }
+    if (!count) return -1;
+    return 0;
+}
+static int rtl_power_on(struct wn821n_ctx *ctx) {
+    uint32_t v32 = rtl_read32(ctx, REG_SYS_CFG);
+    if (v32 & (1u << 24)) {
+        rtl_write8(ctx, REG_LDO_SW_CTRL, 0xc3);
+    } else {
+        v32 = rtl_read32(ctx, REG_8192E_LDOV12);
+        v32 &= 0xff0fffffU;
+        v32 |= 0x00500000U;
+        rtl_write32(ctx, REG_8192E_LDOV12, v32);
+        rtl_write8(ctx, REG_LDO_SW_CTRL, 0x83);
+    }
+    rtl_crystal_afe_adjust(ctx);
+    rtl_disabled_to_emu(ctx);
+    if (rtl_emu_to_active(ctx) != 0) return -1;
+    rtl_write16(ctx, REG_CR, 0x0000);
+    uint16_t cr = rtl_read16(ctx, REG_CR);
+    cr |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4)
+                     | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 9) | (1u << 10));
+    rtl_write16(ctx, REG_CR, cr);
+    return 0;
+}
+static void rtl_reset_8051(struct wn821n_ctx *ctx) {
+    uint8_t v8 = rtl_read8(ctx, REG_RSV_CTRL + 1);
+    rtl_write8(ctx, REG_RSV_CTRL + 1, (uint8_t)(v8 & (uint8_t)~(1u << 0)));
+    uint16_t sys_func = rtl_read16(ctx, REG_SYS_FUNC_EN);
+    rtl_write16(ctx, REG_SYS_FUNC_EN, (uint16_t)(sys_func & (uint16_t)~(1u << 10)));
+    v8 = rtl_read8(ctx, REG_RSV_CTRL + 1);
+    rtl_write8(ctx, REG_RSV_CTRL + 1, (uint8_t)(v8 | (1u << 0)));
+    rtl_write16(ctx, REG_SYS_FUNC_EN, (uint16_t)(sys_func | (1u << 10)));
+}
+static int rtl_download_fw(struct wn821n_ctx *ctx, const uint8_t *fw, uint32_t fw_len) {
+    uint8_t v8 = rtl_read8(ctx, REG_SYS_FUNC_EN + 1);
+    rtl_write8(ctx, REG_SYS_FUNC_EN + 1, (uint8_t)(v8 | 4));
+    rtl_w16_set(ctx, REG_SYS_FUNC_EN, (1u << 10));
+
+    v8 = rtl_read8(ctx, REG_MCUFWDL);
+    if (v8 & (1u << 7)) {
+        rtl_write8(ctx, REG_MCUFWDL, 0x00);
+        rtl_reset_8051(ctx);
+    }
+    rtl_w8_set(ctx, REG_MCUFWDL, (1u << 0));
+    rtl_w32_clr(ctx, REG_MCUFWDL, (1u << 19));
+    rtl_w8_set(ctx, REG_MCUFWDL, (1u << 2));
+
+    int ret = 0;
+    uint32_t pages = fw_len / 4096U;
+    uint32_t remainder = fw_len % 4096U;
+    const uint8_t *ptr = fw;
+
+    for (uint32_t i = 0; i < pages; i++) {
+        v8 = (uint8_t)(rtl_read8(ctx, REG_MCUFWDL + 2) & 0xF8);
+        rtl_write8(ctx, REG_MCUFWDL + 2, (uint8_t)(v8 | (uint8_t)i));
+        if (rtl_writeN(ctx, REG_FW_START_ADDR, ptr, 4096) != 0) {
+            ret = -1;
+            goto out;
+        }
+        ptr += 4096;
+    }
+    if (remainder) {
+        v8 = (uint8_t)(rtl_read8(ctx, REG_MCUFWDL + 2) & 0xF8);
+        rtl_write8(ctx, REG_MCUFWDL + 2, (uint8_t)(v8 | (uint8_t)pages));
+        if (rtl_writeN(ctx, REG_FW_START_ADDR, ptr, (uint16_t)remainder) != 0)
+            ret = -1;
+    }
+out:
+    rtl_w16_clr(ctx, REG_MCUFWDL, (1u << 0));
+    return ret;
+}
+static int rtl_start_fw(struct wn821n_ctx *ctx) {
+    int i;
+    uint32_t v32 = 0;
+    for (i = 0; i < 1000; i++) {
+        v32 = rtl_read32(ctx, REG_MCUFWDL);
+        if (v32 & (1u << 2)) break;
+    }
+    if (i == 1000) return -1;
+    v32 |= (1u << 1);
+    v32 &= ~(1u << 6);
+    rtl_write32(ctx, REG_MCUFWDL, v32);
+    rtl_reset_8051(ctx);
+    for (i = 0; i < 1000; i++) {
+        v32 = rtl_read32(ctx, REG_MCUFWDL);
+        if (v32 & (1u << 6)) break;
+        rtl_udelay(ctx, 100);
+    }
+    if (i == 1000) return -1;
+    return 0;
 }
 
 /* ======================================================================
@@ -946,85 +1132,57 @@ static void rtl8192_send_mgmt_assoc(struct wn821n_ctx *ctx, const char *ssid) {
 static void rtl8192_hw_init(struct wn821n_ctx *ctx) {
     drv_log("wn821n_wifi.sys", "hw_init: start");
 
-    drv_log("wn821n_wifi.sys", "hw_init: FSMCO");
-    uint32_t fsm = rtl_read32(ctx, REG_APS_FSMCO);
-    rtl_write32(ctx, REG_APS_FSMCO, fsm | (1U << 8));
-    drv_sleep_ms(5);
-
-    drv_log("wn821n_wifi.sys", "hw_init: SYS_FUNC_EN");
-    uint16_t fn = rtl_read16(ctx, REG_SYS_FUNC_EN);
-    rtl_write16(ctx, REG_SYS_FUNC_EN, fn | (1U << 10) | (1U << 11) | (1U << 13) | 0x03U);
-
-    if (ctx->chip == CHIP_RTL8192EU && rtl8192eu_fw_len > 32U) {
-        drv_log("wn821n_wifi.sys", "hw_init: firmware load start");
-        rtl_write8(ctx, REG_MCUFWDL, 0x01U);
-        const uint8_t *fw_body = rtl8192eu_fw + 32U;
-        uint32_t fw_sz = rtl8192eu_fw_len - 32U;
-        int failed = 0;
-        for (uint32_t off = 0; off < fw_sz && off < 0x7000U; off += 4U) {
-            uint32_t w = (uint32_t)fw_body[off]
-                       | ((off + 1 < fw_sz ? (uint32_t)fw_body[off + 1] : 0U) << 8)
-                       | ((off + 2 < fw_sz ? (uint32_t)fw_body[off + 2] : 0U) << 16)
-                       | ((off + 3 < fw_sz ? (uint32_t)fw_body[off + 3] : 0U) << 24);
-            if (rtl_write32_check(ctx, (uint16_t)(0x1000U + off), w) != 0) {
-                /* build progress message manually */
-                char msg[64]; int m = 0;
-                const char *p = "hw_init: firmware write FAILED at off=";
-                while (*p && m < (int)sizeof(msg) - 1) msg[m++] = *p++;
-                char hx[5]; int h = 0;
-                uint32_t v = off;
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 28) & 0xF]);
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 24) & 0xF]);
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 20) & 0xF]);
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 16) & 0xF]);
-                for (int i = 0; i < h && m < (int)sizeof(msg) - 1; i++) msg[m++] = hx[i];
-                msg[m] = 0;
-                drv_log("wn821n_wifi.sys", msg);
-                failed = 1;
-                break;
-            }
-            if ((off & 0xFFFU) == 0) {
-                /* progress every 4096 bytes */
-                char msg[64]; int m = 0;
-                const char *p = "hw_init: firmware progress off=";
-                while (*p && m < (int)sizeof(msg) - 1) msg[m++] = *p++;
-                char hx[5]; int h = 0;
-                uint32_t v = off;
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 28) & 0xF]);
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 24) & 0xF]);
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 20) & 0xF]);
-                hx[h++] = (char)("0123456789ABCDEF"[(v >> 16) & 0xF]);
-                for (int i = 0; i < h && m < (int)sizeof(msg) - 1; i++) msg[m++] = hx[i];
-                msg[m] = 0;
-                drv_log("wn821n_wifi.sys", msg);
-            }
-        }
-        if (failed) {
-            drv_log("wn821n_wifi.sys", "hw_init: firmware load FAILED, aborting");
-            return;
-        }
-        rtl_write8(ctx, REG_MCUFWDL, 0x05U);
-        drv_sleep_ms(20);
-        drv_log("wn821n_wifi.sys", "hw_init: firmware load done");
+    if (ctx->chip != CHIP_RTL8192EU) {
+        /* RTL8192CU path: minimal power-on, no efuse-based bring-up */
+        rtl_write16(ctx, REG_CR, 0x02FFU);
+        drv_log("wn821n_wifi.sys", "hw_init: done (CU)");
+        return;
     }
 
-    drv_log("wn821n_wifi.sys", "hw_init: MAC read");
-    /* factory MAC from EFUSE-backed REG_MACID */
-    bool valid_mac = false; int nz=0, nf=0;
-    for (int i=0;i<6;i++) {
-        ctx->mac[i] = rtl_read8(ctx, (uint16_t)(REG_MACID + i));
-        if (ctx->mac[i] != 0x00) nz++;
-        if (ctx->mac[i] != 0xFF) nf++;
+    /* --- efuse MAC (offset 0xd7), fallback to synthetic --- */
+    drv_log("wn821n_wifi.sys", "hw_init: efuse MAC");
+    bool mac_ok = false;
+    for (int i = 0; i < 6; i++) {
+        uint8_t b = 0;
+        if (rtl_efuse_read8(ctx, (uint16_t)(0xd7 + i), &b) == 0 && b != 0xFF && b != 0x00) {
+            ctx->mac[i] = b;
+            mac_ok = true;
+        } else {
+            ctx->mac[i] = 0x00;
+        }
     }
-    valid_mac = (nz>0 && nf>0);
-    if (!valid_mac) {
+    if (!mac_ok) {
         ctx->mac[0]=0xEC; ctx->mac[1]=0x08; ctx->mac[2]=0x6B;
         ctx->mac[3]=0x82; ctx->mac[4]=0x1E; ctx->mac[5]=0x01;
-        for (int i=0;i<6;i++) rtl_write8(ctx, (uint16_t)(REG_MACID+i), ctx->mac[i]);
     }
 
+    /* --- power-on sequence (LDO/crystal/AFE/emu_to_active/CR) --- */
+    drv_log("wn821n_wifi.sys", "hw_init: power_on");
+    if (rtl_power_on(ctx) != 0) {
+        drv_log("wn821n_wifi.sys", "hw_init: power_on FAILED");
+        return;
+    }
+    drv_log("wn821n_wifi.sys", "hw_init: power_on OK");
+
+    /* --- firmware download in 4KB pages --- */
+    if (rtl8192eu_fw_len > 0U) {
+        drv_log("wn821n_wifi.sys", "hw_init: firmware download");
+        if (rtl_download_fw(ctx, rtl8192eu_fw, rtl8192eu_fw_len) != 0) {
+            drv_log("wn821n_wifi.sys", "hw_init: firmware download FAILED");
+            return;
+        }
+        drv_log("wn821n_wifi.sys", "hw_init: firmware downloaded");
+
+        drv_log("wn821n_wifi.sys", "hw_init: start_fw");
+        if (rtl_start_fw(ctx) != 0) {
+            drv_log("wn821n_wifi.sys", "hw_init: start_fw FAILED");
+            return;
+        }
+        drv_log("wn821n_wifi.sys", "hw_init: firmware running");
+    }
+
+    /* --- final register setup --- */
     drv_log("wn821n_wifi.sys", "hw_init: registers");
-    rtl_write16(ctx, REG_CR, 0x02FFU);
     rtl_write8(ctx, REG_MSR, 0x02U);
     rtl_write32(ctx, REG_RCR, 0x000060CEU);
     rtl_write16(ctx, REG_RXFLTMAP2, 0xFFFFU);
