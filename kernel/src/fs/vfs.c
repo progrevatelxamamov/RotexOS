@@ -1021,6 +1021,9 @@ static ssize_t proc_dynamic_read(vfs_node_t *node, void *buf, size_t len, uint64
         n = usb_format_proc_devices(tmp, sizeof(tmp));
     } else if (strcmp(kind, "net_dev") == 0) {
         n = net_format_proc_dev(tmp, sizeof(tmp));
+    } else if (strcmp(kind, "acpi_info") == 0) {
+        extern int acpi_format_proc_info(char *buf, size_t max_len);
+        n = acpi_format_proc_info(tmp, sizeof(tmp));
     }
 
     if (n <= 0 || offset >= (uint64_t)n) return 0;
@@ -1034,9 +1037,9 @@ static const struct vfs_ops g_proc_file_ops = {
     .poll = ramfs_poll,
 };
 
-static void register_proc_entry(const char *name, const char *tag) {
+static void register_proc_entry_at(const char *dir_path, const char *name, const char *tag) {
     vfs_node_t *proc_dir = NULL;
-    if (vfs_resolve("/", "/proc", true, &proc_dir) < 0) return;
+    if (vfs_resolve("/", dir_path, true, &proc_dir) < 0) return;
     vfs_node_t *node = alloc_vnode(name, S_IFREG | 0444, &g_proc_file_ops);
     if (!node) return;
     node->fs_private = (void *)tag;
@@ -1044,14 +1047,25 @@ static void register_proc_entry(const char *name, const char *tag) {
     list_add_tail(&node->sibling, &proc_dir->children);
 }
 
+static void register_proc_entry(const char *name, const char *tag) {
+    register_proc_entry_at("/proc", name, tag);
+}
+
 void procfs_init(void) {
     vfs_mkdir_p("/proc", 0555);
     vfs_mkdir_p("/proc/self", 0555);
+    vfs_mkdir_p("/proc/acpi", 0555);
+    vfs_mkdir_p("/proc/net", 0555);
+    vfs_mkdir_p("/proc/bus/usb", 0555);
     register_proc_entry("version", "version");
     register_proc_entry("meminfo", "meminfo");
     register_proc_entry("cpuinfo", "cpuinfo");
     register_proc_entry("mounts",  "mounts");
     register_proc_entry("cmdline", "cmdline");
+    register_proc_entry("modules", "modules");
+    register_proc_entry_at("/proc/acpi", "info", "acpi_info");
+    register_proc_entry_at("/proc/net",  "dev",  "net_dev");
+    register_proc_entry_at("/proc/bus/usb", "devices", "usb_devs");
 }
 
 void sysfs_init(void) {
