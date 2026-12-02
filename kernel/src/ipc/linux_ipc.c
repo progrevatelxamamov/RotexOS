@@ -1292,9 +1292,22 @@ int64_t sys_sendto_impl(int sockfd, const void *buf, size_t len, int flags,
     if (!kbuf) return -ENOMEM;
     if (copy_from_user(kbuf, buf, len) < 0) { kfree(kbuf); return -EFAULT; }
 
-    if (sk->domain == AF_INET && dest_addr && addrlen >= sizeof(struct sockaddr_in_k)) {
+    if (sk->domain == AF_INET) {
+        /* Resolve destination: explicit `dest_addr` (from `sendto`) or the
+         * connected address (from `connect` + `send`, which glibc expands to
+         * `sendto(fd, buf, len, flags, NULL, 0)` on x86_64). ICMP ping needs
+         * the latter to work without a port. */
         struct sockaddr_in_k sin;
-        if (copy_from_user(&sin, dest_addr, sizeof(sin)) < 0) { kfree(kbuf); return -EFAULT; }
+        if (dest_addr && addrlen >= sizeof(struct sockaddr_in_k)) {
+            if (copy_from_user(&sin, dest_addr, sizeof(sin)) < 0) { kfree(kbuf); return -EFAULT; }
+        } else if (sk->inet_dst_ip_be != 0) {
+            sin.sin_family = AF_INET;
+            sin.sin_port_be = (uint16_t)((sk->inet_dst_port >> 8) | (sk->inet_dst_port << 8));
+            sin.sin_addr_be = sk->inet_dst_ip_be;
+        } else {
+            kfree(kbuf);
+            return -ENOTCONN;
+        }
         uint16_t port_host = (uint16_t)((sin.sin_port_be >> 8) | (sin.sin_port_be << 8));
         /* ICMP Echo Request (`SOCK_RAW` type=3 or `SOCK_DGRAM` protocol=1) */
         if ((sk->type == 3 || sk->protocol == 1) && len >= 8 && kbuf[0] == 8) {
