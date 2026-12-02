@@ -1925,49 +1925,9 @@ int wn821n_driver_main(void) {
     wn_memset(&ctx, 0, sizeof(ctx));
     ctx.urb_buf = dma_va + 0x1000;   /* 4KB scratch for USB + frame building */
 
-    int diag_ticks = 0;
     for (;;) {
         int64_t bva = drv_syscall5(SYS_ROTEX_SUBSYS_REGISTER, SUBSYS_USB_IPC, 0, 0, 0, 0);
         struct usb_cauldron_broker *br = (bva > 0) ? (struct usb_cauldron_broker *)(uintptr_t)bva : NULL;
-
-        /* diagnostics: report broker + slot state every ~10s of polling */
-        if (++diag_ticks % 40 == 1) {
-            if (!br) {
-                drv_log("wn821n_wifi.sys", "diag: no USB broker (xhci.sys not registered?)");
-            } else if (br->magic != 0x55534242U) {
-                drv_log("wn821n_wifi.sys", "diag: broker magic mismatch");
-            } else {
-                /* build diag string manually (no libc format funcs in Ring-3) */
-                char dbg[128]; int n = 0;
-                const char *p = "diag: broker ok, dev_count=";
-                while (*p && n < (int)sizeof(dbg) - 1) dbg[n++] = *p++;
-                uint32_t dc = __atomic_load_n(&br->dev_count, __ATOMIC_ACQUIRE);
-                char num[12]; int m = 0;
-                if (dc == 0) { num[m++] = '0'; }
-                else { char tmp[12]; int t = 0; while (dc && t < 11) { tmp[t++] = (char)('0' + (dc % 10)); dc /= 10; } while (t) num[m++] = tmp[--t]; }
-                while (m && n < (int)sizeof(dbg) - 1) dbg[n++] = num[--m];
-                for (uint32_t s = 0; s < USB_IPC_SLOTS && n < (int)sizeof(dbg) - 32; s++) {
-                    struct usb_cauldron_dev_entry *d = &br->devs[s];
-                    if (!__atomic_load_n(&d->present, __ATOMIC_ACQUIRE)) continue;
-                    if (n + 24 >= (int)sizeof(dbg)) break;
-                    dbg[n++] = ' '; dbg[n++] = '[';
-                    dbg[n++] = (char)('0' + (s / 10)); dbg[n++] = (char)('0' + (s % 10));
-                    dbg[n++] = ':';
-                    char hx[5]; int h = 0;
-                    uint16_t v = d->vendor_id;
-                    hx[h++] = (char)("0123456789ABCDEF"[(v >> 12) & 0xF]);
-                    hx[h++] = (char)("0123456789ABCDEF"[(v >> 8) & 0xF]);
-                    hx[h++] = ':';
-                    v = d->product_id;
-                    hx[h++] = (char)("0123456789ABCDEF"[(v >> 12) & 0xF]);
-                    hx[h++] = (char)("0123456789ABCDEF"[(v >> 8) & 0xF]);
-                    for (int i = 0; i < h && n < (int)sizeof(dbg) - 1; i++) dbg[n++] = hx[i];
-                    dbg[n++] = ']';
-                }
-                dbg[n] = 0;
-                drv_log("wn821n_wifi.sys", dbg);
-            }
-        }
 
         if (br && br->magic == 0x55534242U) {
             for (uint32_t s = 0; s < USB_IPC_SLOTS; s++) {
